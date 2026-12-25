@@ -1,0 +1,1204 @@
+use crate::diagnostics::{parse_diagnostics, CompilerDiagnostic};
+use crate::toolchains::autograph::build_plan_for_file;
+use crate::toolchains::detect::resolve_compiler;
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::fs;
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+use tauri::ipc::Channel;
+use tauri::State;
+
+#[derive(Default)]
+pub struct RunnerState {
+    cancel_flag: Arc<AtomicBool>,
+    is_running: Arc<AtomicBool>,
+    active_job: Arc<Mutex<Option<usize>>>,
+    live_stdin: Arc<Mutex<Option<fs::File>>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RunStreamEvent {
+    pub stream: String, // "stdout" | "stderr" | "system" | "metrics"
+    pub text: String,
+    pub metrics: Option<ExecutionMetrics>,
+    pub diagnostics: Option<Vec<CompilerDiagnostic>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExecutionMetrics {
+    pub language: String,
+    pub compiler: String,
+    pub version: String,
+    pub flags: String,
+    pub compile_ms: u64,
+    pub run_ms: u64,
+    pub run_delta_pct: Option<f64>,
+    pub peak_memory_bytes: u64,
+    pub exit_code: i32,
+    pub stdout: String,
+    pub stderr: String,
+    pub diagnostics: Vec<CompilerDiagnostic>,
+    pub timed_out: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TestCase {
+    pub id: String,
+    pub name: String,
+    pub stdin: String,
+    pub expected_stdout: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TestCaseResult {
+    pub id: String,
+    pub name: String,
+    pub passed: bool,
+    pub actual_stdout: String,
+    pub expected_stdout: String,
+    pub stderr: String,
+    pub run_ms: u64,
+    pub peak_memory_bytes: u64,
+    pub exit_code: i32,
+    pub timed_out: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RunBothResult {
+    pub left: ExecutionMetrics,
+    pub right: ExecutionMetrics,
+    pub outputs_match: bool,
+    pub summary: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+struct HistoryCache {
+    entries: HashMap<String, u64>,
+}
+
+fn history_path(workspace_root: &str) -> PathBuf {
+    let dir = Path::new(workspace_root).join(".polyforge");
+    let _ = fs::create_dir_all(&dir);
+    dir.join("history.json")
+}
+
+fn load_prev_run_ms(workspace_root: &str, key: &str) -> Option<u64> {
+    let raw = fs::read_to_string(history_path(workspace_root)).ok()?;
+    let cache: HistoryCache = serde_json::from_str(&raw).ok()?;
+    cache.entries.get(key).copied()
+}
+
+fn save_run_ms(workspace_root: &str, key: &str, run_ms: u64) {
+    let p = history_path(workspace_root);
+    let mut cache: HistoryCache = fs::read_to_string(&p)
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default();
+    cache.entries.insert(key.to_string(), run_ms);
+    if let Ok(json) = serde_json::to_string_pretty(&cache) {
+        let _ = fs::write(p, json);
+    }
+}
+
+fn build_output_dir(workspace_root: &str, language: &str) -> PathBuf {
+    let dir = Path::new(workspace_root)
+        .join(".polyforge")
+        .join("build")
+        .join(language);
+    let _ = fs::create_dir_all(&dir);
+    dir
+}
+
+#[cfg(target_os = "windows")]
+fn run_with_job_object(
+    exe: &str,
+    args: &[String],
+    cwd: &str,
+    stdin_data: &str,
+    timeout_ms: u64,
+    cancel_flag: Option<&Arc<AtomicBool>>,
+) -> Result<(String, String, i32, u64, u64, bool), String> {
+    use std::os::windows::ffi::OsStrExt;
+    use std::os::windows::io::FromRawHandle;
+    use windows_sys::Win32::Foundation::{
+        CloseHandle, HANDLE, INVALID_HANDLE_VALUE, WAIT_OBJECT_0, WAIT_TIMEOUT,
+    };
+    use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
+    use windows_sys::Win32::System::JobObjects::{
+        AssignProcessToJobObject, CreateJobObjectW, JobObjectBasicAccountingInformation,
+        JobObjectExtendedLimitInformation, QueryInformationJobObject, SetInformationJobObject,
+        TerminateJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+        JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+    };
+    use windows_sys::Win32::System::Pipes::CreatePipe;
+    use windows_sys::Win32::System::Threading::{
+        CreateProcessW, GetExitCodeProcess, ResumeThread, WaitForSingleObject,
+        CREATE_NO_WINDOW, CREATE_SUSPENDED, PROCESS_INFORMATION, STARTF_USESTDHANDLES,
+        STARTUPINFOW,
+    };
+
+    fn quote_arg(a: &str) -> String {
+        if a.contains(' ') || a.contains('\t') || a.contains('"') || a.is_empty() {
+            format!("\"{}\"", a.replace('"', "\\\""))
+        } else {
+            a.to_string()
+        }
+    }
+
+    let mut cmdline = quote_arg(exe);
+    for a in args {
+        cmdline.push(' ');
+        cmdline.push_str(&quote_arg(a));
+    }
+    let mut cmdline_w: Vec<u16> = cmdline.encode_utf16().chain(std::iter::once(0)).collect();
+    let cwd_w: Vec<u16> = std::ffi::OsStr::new(cwd)
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+
+    unsafe {
+        let sa = SECURITY_ATTRIBUTES {
+            nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+            lpSecurityDescriptor: std::ptr::null_mut(),
+            bInheritHandle: 1,
+        };
+
+        let mut stdin_read: HANDLE = std::ptr::null_mut();
+        let mut stdin_write: HANDLE = std::ptr::null_mut();
+        let mut stdout_read: HANDLE = std::ptr::null_mut();
+        let mut stdout_write: HANDLE = std::ptr::null_mut();
+        let mut stderr_read: HANDLE = std::ptr::null_mut();
+        let mut stderr_write: HANDLE = std::ptr::null_mut();
+
+        if CreatePipe(&mut stdin_read, &mut stdin_write, &sa, 0) == 0
+            || CreatePipe(&mut stdout_read, &mut stdout_write, &sa, 0) == 0
+            || CreatePipe(&mut stderr_read, &mut stderr_write, &sa, 0) == 0
+        {
+            return Err("Failed to create Win32 pipes".to_string());
+        }
+
+        // Ensure parent-side handles are not inherited
+        use windows_sys::Win32::Foundation::{SetHandleInformation, HANDLE_FLAG_INHERIT};
+        SetHandleInformation(stdin_write, HANDLE_FLAG_INHERIT, 0);
+        SetHandleInformation(stdout_read, HANDLE_FLAG_INHERIT, 0);
+        SetHandleInformation(stderr_read, HANDLE_FLAG_INHERIT, 0);
+
+        // Create Win32 Job Object with KILL_ON_JOB_CLOSE
+        let job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
+        if !job.is_null() && job != INVALID_HANDLE_VALUE {
+            let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
+            info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            SetInformationJobObject(
+                job,
+                JobObjectExtendedLimitInformation,
+                &info as *const _ as *const _,
+                std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+            );
+        }
+
+        let mut si: STARTUPINFOW = std::mem::zeroed();
+        si.cb = std::mem::size_of::<STARTUPINFOW>() as u32;
+        si.dwFlags = STARTF_USESTDHANDLES;
+        si.hStdInput = stdin_read;
+        si.hStdOutput = stdout_write;
+        si.hStdError = stderr_write;
+
+        let mut pi: PROCESS_INFORMATION = std::mem::zeroed();
+
+        // Spawn suspended inside no-window mode
+        let ok = CreateProcessW(
+            std::ptr::null(),
+            cmdline_w.as_mut_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            1,
+            CREATE_SUSPENDED | CREATE_NO_WINDOW,
+            std::ptr::null(),
+            cwd_w.as_ptr(),
+            &si,
+            &mut pi,
+        );
+
+        // Close child ends in parent
+        CloseHandle(stdin_read);
+        CloseHandle(stdout_write);
+        CloseHandle(stderr_write);
+
+        if ok == 0 {
+            CloseHandle(stdin_write);
+            CloseHandle(stdout_read);
+            CloseHandle(stderr_read);
+            if !job.is_null() {
+                CloseHandle(job);
+            }
+            return Err(format!("Failed to launch process: {}", exe));
+        }
+
+        // Attach suspended process to Job Object before resuming
+        if !job.is_null() && job != INVALID_HANDLE_VALUE {
+            AssignProcessToJobObject(job, pi.hProcess);
+        }
+
+        // Write initial stdin data if provided (batch/compare mode), otherwise leave open for live interactive input
+        let mut live_stdin_opt: Option<fs::File> = Some(fs::File::from_raw_handle(stdin_write as _));
+        if !stdin_data.is_empty() {
+            if let Some(mut f) = live_stdin_opt.take() {
+                let _ = f.write_all(stdin_data.as_bytes());
+                let _ = f.flush();
+            }
+        }
+        // Keep handle closed in non-streaming mode to signal EOF cleanly
+        drop(live_stdin_opt);
+
+        let start = Instant::now();
+        ResumeThread(pi.hThread);
+
+        // Read stdout & stderr on helper threads to avoid pipe deadlocks
+        let out_handle = stdout_read as usize;
+        let out_thread = std::thread::spawn(move || {
+            let mut f = fs::File::from_raw_handle(out_handle as _);
+            let mut buf = Vec::new();
+            let _ = f.read_to_end(&mut buf);
+            String::from_utf8_lossy(&buf).replace("\r\n", "\n")
+        });
+        let err_handle = stderr_read as usize;
+        let err_thread = std::thread::spawn(move || {
+            let mut f = fs::File::from_raw_handle(err_handle as _);
+            let mut buf = Vec::new();
+            let _ = f.read_to_end(&mut buf);
+            String::from_utf8_lossy(&buf).replace("\r\n", "\n")
+        });
+
+        let mut timed_out = false;
+        let deadline = start + Duration::from_millis(timeout_ms);
+        loop {
+            let wait_res = WaitForSingleObject(pi.hProcess, 25);
+            if wait_res == WAIT_OBJECT_0 {
+                break;
+            }
+            if wait_res == WAIT_TIMEOUT {
+                let cancelled = cancel_flag.map(|f| f.load(Ordering::Relaxed)).unwrap_or(false);
+                if cancelled || Instant::now() >= deadline {
+                    timed_out = !cancelled;
+                    if !job.is_null() && job != INVALID_HANDLE_VALUE {
+                        TerminateJobObject(job, 1);
+                    }
+                    WaitForSingleObject(pi.hProcess, 500);
+                    break;
+                }
+            } else {
+                break;
+            }
+        }
+
+        let run_ms = start.elapsed().as_millis() as u64;
+        let mut exit_code: u32 = 0;
+        GetExitCodeProcess(pi.hProcess, &mut exit_code);
+
+        // Query PeakProcessMemoryUsed from Job Object
+        let mut peak_mem: u64 = 0;
+        if !job.is_null() && job != INVALID_HANDLE_VALUE {
+            let mut ext_info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
+            let mut ret_len: u32 = 0;
+            if QueryInformationJobObject(
+                job,
+                JobObjectExtendedLimitInformation,
+                &mut ext_info as *mut _ as *mut _,
+                std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+                &mut ret_len,
+            ) != 0
+            {
+                peak_mem = ext_info.PeakProcessMemoryUsed as u64;
+            }
+            // Also touch basic accounting constant cleanly if needed
+            let _ = JobObjectBasicAccountingInformation;
+            CloseHandle(job);
+        }
+
+        CloseHandle(pi.hThread);
+        CloseHandle(pi.hProcess);
+
+        let stdout = out_thread.join().unwrap_or_default();
+        let stderr = err_thread.join().unwrap_or_default();
+
+        Ok((stdout, stderr, exit_code as i32, run_ms, peak_mem, timed_out))
+    }
+}
+
+fn compile_if_needed(
+    file_path: &str,
+    language: &str,
+    workspace_root: &str,
+) -> Result<(String, Vec<String>, u64, String, String, String, String), String> {
+    let tc = resolve_compiler(language, Some(workspace_root), None);
+    if !tc.available {
+        return Err(format!("{} toolchain is not installed. Open Settings → Languages & Toolchains to install it in 1 click.", tc.label));
+    }
+    let exe_path = tc.path.clone().unwrap_or_default();
+    let version = tc.version.clone().unwrap_or_else(|| "unknown".into());
+    let plan = build_plan_for_file(file_path, language);
+    let flags_str = plan.extra_flags.join(" ");
+
+    match language {
+        "c" | "cpp" => {
+            let out_dir = build_output_dir(workspace_root, language);
+            let stem = Path::new(file_path)
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("main");
+            let bin_path = out_dir.join(format!("{}.exe", stem));
+            let bin_str = bin_path.to_string_lossy().to_string();
+
+            let mut cmd = Command::new(&exe_path);
+            for f in &plan.extra_flags {
+                if !f.starts_with("-l") {
+                    cmd.arg(f);
+                }
+            }
+            for inc in &plan.include_dirs {
+                cmd.arg("-I").arg(inc);
+            }
+            for src in &plan.sources {
+                cmd.arg(src);
+            }
+            cmd.arg("-o").arg(&bin_str);
+            for f in &plan.extra_flags {
+                if f.starts_with("-l") {
+                    cmd.arg(f);
+                }
+            }
+            cmd.current_dir(workspace_root);
+            #[cfg(target_os = "windows")]
+            {
+                use std::os::windows::process::CommandExt;
+                cmd.creation_flags(0x08000000);
+            }
+
+            let t0 = Instant::now();
+            let out = cmd.output().map_err(|e| format!("Failed to invoke compiler: {}", e))?;
+            let compile_ms = t0.elapsed().as_millis() as u64;
+            let stderr = String::from_utf8_lossy(&out.stderr).replace("\r\n", "\n");
+            let stdout = String::from_utf8_lossy(&out.stdout).replace("\r\n", "\n");
+            if !out.status.success() {
+                return Err(format!("__COMPILE_FAIL__{}__MS__{}", format!("{}{}", stderr, stdout), compile_ms));
+            }
+            Ok((bin_str, vec![], compile_ms, tc.compiler, version, flags_str, stderr))
+        }
+        "csharp" => {
+            // .NET 10 file-based app support (`dotnet run <file.cs>`)
+            Ok((exe_path, vec!["run".into(), "--nologo".into(), file_path.into()], 0, tc.compiler, version, flags_str, String::new()))
+        }
+        "java" => {
+            // Prefer JDK 22+ multi-file source launcher (`java Main.java`), fallback javac
+            Ok((exe_path, vec![file_path.into()], 0, tc.compiler, version, "source-launch".into(), String::new()))
+        }
+        _ => Ok((exe_path, vec!["-u".into(), file_path.into()], 0, tc.compiler, version, "-u".into(), String::new())),
+    }
+}
+
+pub fn execute_single_sync(
+    file_path: &str,
+    language: &str,
+    workspace_root: &str,
+    stdin_data: &str,
+    timeout_ms: u64,
+    cancel_flag: Option<&Arc<AtomicBool>>,
+) -> ExecutionMetrics {
+    let cwd = if Path::new(workspace_root).exists() {
+        workspace_root.to_string()
+    } else {
+        Path::new(file_path)
+            .parent()
+            .map(|p| p.to_string_lossy().to_string())
+            .unwrap_or_else(|| ".".to_string())
+    };
+
+    match compile_if_needed(file_path, language, &cwd) {
+        Ok((run_exe, run_args, compile_ms, compiler, version, flags, compile_warnings)) => {
+            match run_with_job_object(&run_exe, &run_args, &cwd, stdin_data, timeout_ms, cancel_flag) {
+                Ok((stdout, stderr, exit_code, run_ms, peak_mem, timed_out)) => {
+                    let combined_err = format!("{}{}", compile_warnings, stderr);
+                    let diags = parse_diagnostics(language, &combined_err);
+                    let prev = load_prev_run_ms(&cwd, file_path);
+                    let delta = prev.and_then(|p| {
+                        if p == 0 { None } else { Some(((run_ms as f64 - p as f64) / p as f64) * 100.0) }
+                    });
+                    if exit_code == 0 && !timed_out {
+                        save_run_ms(&cwd, file_path, run_ms);
+                    }
+                    ExecutionMetrics {
+                        language: language.into(),
+                        compiler,
+                        version,
+                        flags,
+                        compile_ms,
+                        run_ms,
+                        run_delta_pct: delta,
+                        peak_memory_bytes: peak_mem,
+                        exit_code,
+                        stdout,
+                        stderr: combined_err,
+                        diagnostics: diags,
+                        timed_out,
+                    }
+                }
+                Err(e) => ExecutionMetrics {
+                    language: language.into(),
+                    compiler,
+                    version,
+                    flags,
+                    compile_ms,
+                    run_ms: 0,
+                    run_delta_pct: None,
+                    peak_memory_bytes: 0,
+                    exit_code: -1,
+                    stdout: String::new(),
+                    stderr: e,
+                    diagnostics: vec![],
+                    timed_out: false,
+                },
+            }
+        }
+        Err(err) => {
+            if let Some(rest) = err.strip_prefix("__COMPILE_FAIL__") {
+                let (msg, ms_str) = rest.split_once("__MS__").unwrap_or((rest, "0"));
+                let compile_ms = ms_str.parse::<u64>().unwrap_or(0);
+                let diags = parse_diagnostics(language, msg);
+                ExecutionMetrics {
+                    language: language.into(),
+                    compiler: language.into(),
+                    version: String::new(),
+                    flags: String::new(),
+                    compile_ms,
+                    run_ms: 0,
+                    run_delta_pct: None,
+                    peak_memory_bytes: 0,
+                    exit_code: 1,
+                    stdout: String::new(),
+                    stderr: msg.to_string(),
+                    diagnostics: diags,
+                    timed_out: false,
+                }
+            } else {
+                ExecutionMetrics {
+                    language: language.into(),
+                    compiler: language.into(),
+                    version: String::new(),
+                    flags: String::new(),
+                    compile_ms: 0,
+                    run_ms: 0,
+                    run_delta_pct: None,
+                    peak_memory_bytes: 0,
+                    exit_code: -1,
+                    stdout: String::new(),
+                    stderr: err,
+                    diagnostics: vec![],
+                    timed_out: false,
+                }
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn run_interactive_with_job_object(
+    exe: &str,
+    args: &[String],
+    cwd: &str,
+    timeout_ms: u64,
+    cancel_flag: &Arc<AtomicBool>,
+    live_stdin: &Arc<Mutex<Option<fs::File>>>,
+    on_event: &Channel<RunStreamEvent>,
+) -> Result<(String, String, i32, u64, u64, bool), String> {
+    use std::os::windows::ffi::OsStrExt;
+    use std::os::windows::io::FromRawHandle;
+    use windows_sys::Win32::Foundation::{
+        CloseHandle, SetHandleInformation, HANDLE, HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE,
+        WAIT_OBJECT_0, WAIT_TIMEOUT,
+    };
+    use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
+    use windows_sys::Win32::System::JobObjects::{
+        AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
+        QueryInformationJobObject, SetInformationJobObject, TerminateJobObject,
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+    };
+    use windows_sys::Win32::System::Pipes::CreatePipe;
+    use windows_sys::Win32::System::Threading::{
+        CreateProcessW, GetExitCodeProcess, ResumeThread, WaitForSingleObject, CREATE_NO_WINDOW,
+        CREATE_SUSPENDED, PROCESS_INFORMATION, STARTF_USESTDHANDLES, STARTUPINFOW,
+    };
+
+    fn quote_arg(a: &str) -> String {
+        if a.contains(' ') || a.contains('\t') || a.contains('"') || a.is_empty() {
+            format!("\"{}\"", a.replace('"', "\\\""))
+        } else {
+            a.to_string()
+        }
+    }
+
+    let mut cmdline = quote_arg(exe);
+    for a in args {
+        cmdline.push(' ');
+        cmdline.push_str(&quote_arg(a));
+    }
+    let mut cmdline_w: Vec<u16> = cmdline.encode_utf16().chain(std::iter::once(0)).collect();
+    let cwd_w: Vec<u16> = std::ffi::OsStr::new(cwd)
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+
+    unsafe {
+        let sa = SECURITY_ATTRIBUTES {
+            nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+            lpSecurityDescriptor: std::ptr::null_mut(),
+            bInheritHandle: 1,
+        };
+
+        let mut stdin_read: HANDLE = std::ptr::null_mut();
+        let mut stdin_write: HANDLE = std::ptr::null_mut();
+        let mut stdout_read: HANDLE = std::ptr::null_mut();
+        let mut stdout_write: HANDLE = std::ptr::null_mut();
+        let mut stderr_read: HANDLE = std::ptr::null_mut();
+        let mut stderr_write: HANDLE = std::ptr::null_mut();
+
+        if CreatePipe(&mut stdin_read, &mut stdin_write, &sa, 0) == 0
+            || CreatePipe(&mut stdout_read, &mut stdout_write, &sa, 0) == 0
+            || CreatePipe(&mut stderr_read, &mut stderr_write, &sa, 0) == 0
+        {
+            return Err("Failed to create Win32 pipes".to_string());
+        }
+
+        SetHandleInformation(stdin_write, HANDLE_FLAG_INHERIT, 0);
+        SetHandleInformation(stdout_read, HANDLE_FLAG_INHERIT, 0);
+        SetHandleInformation(stderr_read, HANDLE_FLAG_INHERIT, 0);
+
+        let job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
+        if !job.is_null() && job != INVALID_HANDLE_VALUE {
+            let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
+            info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            SetInformationJobObject(
+                job,
+                JobObjectExtendedLimitInformation,
+                &info as *const _ as *const _,
+                std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+            );
+        }
+
+        let mut si: STARTUPINFOW = std::mem::zeroed();
+        si.cb = std::mem::size_of::<STARTUPINFOW>() as u32;
+        si.dwFlags = STARTF_USESTDHANDLES;
+        si.hStdInput = stdin_read;
+        si.hStdOutput = stdout_write;
+        si.hStdError = stderr_write;
+
+        let mut pi: PROCESS_INFORMATION = std::mem::zeroed();
+        let ok = CreateProcessW(
+            std::ptr::null(),
+            cmdline_w.as_mut_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            1,
+            CREATE_SUSPENDED | CREATE_NO_WINDOW,
+            std::ptr::null(),
+            cwd_w.as_ptr(),
+            &si,
+            &mut pi,
+        );
+
+        CloseHandle(stdin_read);
+        CloseHandle(stdout_write);
+        CloseHandle(stderr_write);
+
+        if ok == 0 {
+            CloseHandle(stdin_write);
+            CloseHandle(stdout_read);
+            CloseHandle(stderr_read);
+            if !job.is_null() {
+                CloseHandle(job);
+            }
+            return Err(format!("Failed to launch process: {}", exe));
+        }
+
+        if !job.is_null() && job != INVALID_HANDLE_VALUE {
+            AssignProcessToJobObject(job, pi.hProcess);
+        }
+
+        // Publish live stdin writer so Output tab can stream user input immediately
+        if let Ok(mut guard) = live_stdin.lock() {
+            *guard = Some(fs::File::from_raw_handle(stdin_write as _));
+        }
+
+        let start = Instant::now();
+        ResumeThread(pi.hThread);
+
+        // Stream stdout live with runaway-output throttle (max ~1MB captured in memory)
+        let out_handle = stdout_read as usize;
+        let out_ch = on_event.clone();
+        let out_thread = std::thread::spawn(move || {
+            let mut f = fs::File::from_raw_handle(out_handle as _);
+            let mut buf = [0u8; 4096];
+            let mut total = String::new();
+            let mut last_send = Instant::now();
+            let mut pending = String::new();
+            let mut truncated = false;
+            loop {
+                match f.read(&mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        let chunk = String::from_utf8_lossy(&buf[..n]).replace("\r\n", "\n");
+                        if total.len() < 512 * 1024 {
+                            total.push_str(&chunk);
+                            pending.push_str(&chunk);
+                            if last_send.elapsed() >= Duration::from_millis(16) || pending.len() >= 1024 {
+                                let _ = out_ch.send(RunStreamEvent {
+                                    stream: "stdout".into(),
+                                    text: std::mem::take(&mut pending),
+                                    metrics: None,
+                                    diagnostics: None,
+                                });
+                                last_send = Instant::now();
+                            }
+                        } else if !truncated {
+                            truncated = true;
+                            let _ = out_ch.send(RunStreamEvent {
+                                stream: "system".into(),
+                                text: "\n[Output throttled after 512 KB]\n".into(),
+                                metrics: None,
+                                diagnostics: None,
+                            });
+                        }
+                    }
+                }
+            }
+            if !pending.is_empty() {
+                let _ = out_ch.send(RunStreamEvent {
+                    stream: "stdout".into(),
+                    text: pending,
+                    metrics: None,
+                    diagnostics: None,
+                });
+            }
+            total
+        });
+
+        let err_handle = stderr_read as usize;
+        let err_ch = on_event.clone();
+        let err_thread = std::thread::spawn(move || {
+            let mut f = fs::File::from_raw_handle(err_handle as _);
+            let mut buf = [0u8; 4096];
+            let mut total = String::new();
+            loop {
+                match f.read(&mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        let chunk = String::from_utf8_lossy(&buf[..n]).replace("\r\n", "\n");
+                        if total.len() < 256 * 1024 {
+                            total.push_str(&chunk);
+                            let _ = err_ch.send(RunStreamEvent {
+                                stream: "stderr".into(),
+                                text: chunk,
+                                metrics: None,
+                                diagnostics: None,
+                            });
+                        }
+                    }
+                }
+            }
+            total
+        });
+
+        let mut timed_out = false;
+        let deadline = start + Duration::from_millis(timeout_ms);
+        loop {
+            let wait_res = WaitForSingleObject(pi.hProcess, 25);
+            if wait_res == WAIT_OBJECT_0 {
+                break;
+            }
+            if wait_res == WAIT_TIMEOUT {
+                let cancelled = cancel_flag.load(Ordering::Relaxed);
+                if cancelled || Instant::now() >= deadline {
+                    timed_out = !cancelled;
+                    if !job.is_null() && job != INVALID_HANDLE_VALUE {
+                        TerminateJobObject(job, 1);
+                    }
+                    WaitForSingleObject(pi.hProcess, 500);
+                    break;
+                }
+            } else {
+                break;
+            }
+        }
+
+        // Drop live stdin handle on exit
+        if let Ok(mut guard) = live_stdin.lock() {
+            *guard = None;
+        }
+
+        let run_ms = start.elapsed().as_millis() as u64;
+        let mut exit_code: u32 = 0;
+        GetExitCodeProcess(pi.hProcess, &mut exit_code);
+
+        let mut peak_mem: u64 = 0;
+        if !job.is_null() && job != INVALID_HANDLE_VALUE {
+            let mut ext_info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
+            let mut ret_len: u32 = 0;
+            if QueryInformationJobObject(
+                job,
+                JobObjectExtendedLimitInformation,
+                &mut ext_info as *mut _ as *mut _,
+                std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+                &mut ret_len,
+            ) != 0
+            {
+                peak_mem = ext_info.PeakProcessMemoryUsed as u64;
+            }
+            CloseHandle(job);
+        }
+
+        CloseHandle(pi.hThread);
+        CloseHandle(pi.hProcess);
+
+        let stdout = out_thread.join().unwrap_or_default();
+        let stderr = err_thread.join().unwrap_or_default();
+
+        Ok((stdout, stderr, exit_code as i32, run_ms, peak_mem, timed_out))
+    }
+}
+
+fn describe_exit_code(code: i32) -> Option<&'static str> {
+    match code as u32 {
+        0xC0000005 => Some("CRASH: Segmentation fault / Access violation (0xC0000005)"),
+        0xC0000094 => Some("CRASH: Integer division by zero (0xC0000094)"),
+        0xC00000FD => Some("CRASH: Stack overflow (0xC00000FD)"),
+        0xC0000409 => Some("CRASH: Stack buffer overrun (0xC0000409)"),
+        _ => None,
+    }
+}
+
+#[tauri::command]
+pub fn send_run_stdin(state: State<'_, RunnerState>, data: String) -> Result<(), String> {
+    let mut guard = state.live_stdin.lock().map_err(|e| e.to_string())?;
+    let Some(f) = guard.as_mut() else {
+        return Err("No active process accepting stdin".to_string());
+    };
+    f.write_all(data.as_bytes()).map_err(|e| e.to_string())?;
+    f.flush().map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+#[tauri::command]
+pub fn close_run_stdin(state: State<'_, RunnerState>) -> Result<(), String> {
+    let mut guard = state.live_stdin.lock().map_err(|e| e.to_string())?;
+    *guard = None;
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn run_code(
+    state: State<'_, RunnerState>,
+    file_path: String,
+    language: String,
+    workspace_root: String,
+    stdin_data: Option<String>,
+    on_event: Channel<RunStreamEvent>,
+) -> Result<ExecutionMetrics, String> {
+    // Prevent overlapping duplicate runs on rapid double-click / double F5
+    if state
+        .is_running
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        return Err("A program is already running. Stop it before starting a new run.".into());
+    }
+    state.cancel_flag.store(false, Ordering::Relaxed);
+    let cancel = state.cancel_flag.clone();
+    let is_running = state.is_running.clone();
+    let live_stdin = state.live_stdin.clone();
+    let _ = stdin_data;
+    let ch = on_event.clone();
+
+    let metrics = tokio::task::spawn_blocking(move || {
+        let cwd = if Path::new(&workspace_root).exists() {
+            workspace_root.clone()
+        } else {
+            Path::new(&file_path)
+                .parent()
+                .map(|p| p.to_string_lossy().to_string())
+                .unwrap_or_else(|| ".".to_string())
+        };
+
+        let result = match compile_if_needed(&file_path, &language, &cwd) {
+            Ok((run_exe, run_args, compile_ms, compiler, version, flags, compile_warnings)) => {
+                if !compile_warnings.is_empty() {
+                    let _ = ch.send(RunStreamEvent {
+                        stream: "stderr".into(),
+                        text: compile_warnings.clone(),
+                        metrics: None,
+                        diagnostics: None,
+                    });
+                }
+                match run_interactive_with_job_object(
+                    &run_exe,
+                    &run_args,
+                    &cwd,
+                    60_000,
+                    &cancel,
+                    &live_stdin,
+                    &ch,
+                ) {
+                    Ok((stdout, stderr, exit_code, run_ms, peak_mem, timed_out)) => {
+                        let crash_note = describe_exit_code(exit_code);
+                        if let Some(note) = crash_note {
+                            let _ = ch.send(RunStreamEvent {
+                                stream: "stderr".into(),
+                                text: format!("\n{}\n", note),
+                                metrics: None,
+                                diagnostics: None,
+                            });
+                        }
+                        let combined_err = format!(
+                            "{}{}{}",
+                            compile_warnings,
+                            stderr,
+                            crash_note.map(|n| format!("\n{}\n", n)).unwrap_or_default()
+                        );
+                        let diags = parse_diagnostics(&language, &combined_err);
+                        let prev = load_prev_run_ms(&cwd, &file_path);
+                        let delta = prev.and_then(|p| {
+                            if p == 0 {
+                                None
+                            } else {
+                                Some(((run_ms as f64 - p as f64) / p as f64) * 100.0)
+                            }
+                        });
+                        if exit_code == 0 && !timed_out {
+                            save_run_ms(&cwd, &file_path, run_ms);
+                        }
+                        ExecutionMetrics {
+                            language,
+                            compiler,
+                            version,
+                            flags,
+                            compile_ms,
+                            run_ms,
+                            run_delta_pct: delta,
+                            peak_memory_bytes: peak_mem,
+                            exit_code,
+                            stdout,
+                            stderr: combined_err,
+                            diagnostics: diags,
+                            timed_out,
+                        }
+                    }
+                    Err(e) => ExecutionMetrics {
+                        language,
+                        compiler,
+                        version,
+                        flags,
+                        compile_ms,
+                        run_ms: 0,
+                        run_delta_pct: None,
+                        peak_memory_bytes: 0,
+                        exit_code: -1,
+                        stdout: String::new(),
+                        stderr: e,
+                        diagnostics: vec![],
+                        timed_out: false,
+                    },
+                }
+            }
+            Err(err) => {
+                if let Some(rest) = err.strip_prefix("__COMPILE_FAIL__") {
+                    let (msg, ms_str) = rest.split_once("__MS__").unwrap_or((rest, "0"));
+                    let compile_ms = ms_str.parse::<u64>().unwrap_or(0);
+                    let diags = parse_diagnostics(&language, msg);
+                    let _ = ch.send(RunStreamEvent {
+                        stream: "stderr".into(),
+                        text: msg.to_string(),
+                        metrics: None,
+                        diagnostics: Some(diags.clone()),
+                    });
+                    ExecutionMetrics {
+                        language: language.clone(),
+                        compiler: language,
+                        version: String::new(),
+                        flags: String::new(),
+                        compile_ms,
+                        run_ms: 0,
+                        run_delta_pct: None,
+                        peak_memory_bytes: 0,
+                        exit_code: 1,
+                        stdout: String::new(),
+                        stderr: msg.to_string(),
+                        diagnostics: diags,
+                        timed_out: false,
+                    }
+                } else {
+                    let _ = ch.send(RunStreamEvent {
+                        stream: "stderr".into(),
+                        text: err.clone(),
+                        metrics: None,
+                        diagnostics: None,
+                    });
+                    ExecutionMetrics {
+                        language: language.clone(),
+                        compiler: language,
+                        version: String::new(),
+                        flags: String::new(),
+                        compile_ms: 0,
+                        run_ms: 0,
+                        run_delta_pct: None,
+                        peak_memory_bytes: 0,
+                        exit_code: -1,
+                        stdout: String::new(),
+                        stderr: err,
+                        diagnostics: vec![],
+                        timed_out: false,
+                    }
+                }
+            }
+        };
+        is_running.store(false, Ordering::SeqCst);
+        result
+    })
+    .await
+    .map_err(|e| e.to_string())?;
+
+    let _ = on_event.send(RunStreamEvent {
+        stream: "metrics".into(),
+        text: String::new(),
+        metrics: Some(metrics.clone()),
+        diagnostics: Some(metrics.diagnostics.clone()),
+    });
+
+    Ok(metrics)
+}
+
+#[tauri::command]
+pub async fn build_code(
+    file_path: String,
+    language: String,
+    workspace_root: String,
+) -> Result<ExecutionMetrics, String> {
+    tokio::task::spawn_blocking(move || {
+        match compile_if_needed(&file_path, &language, &workspace_root) {
+            Ok((_bin, _args, compile_ms, compiler, version, flags, warnings)) => {
+                let diags = parse_diagnostics(&language, &warnings);
+                Ok(ExecutionMetrics {
+                    language,
+                    compiler,
+                    version,
+                    flags,
+                    compile_ms,
+                    run_ms: 0,
+                    run_delta_pct: None,
+                    peak_memory_bytes: 0,
+                    exit_code: 0,
+                    stdout: "Build succeeded.\n".into(),
+                    stderr: warnings,
+                    diagnostics: diags,
+                    timed_out: false,
+                })
+            }
+            Err(err) => {
+                let (msg, ms) = if let Some(rest) = err.strip_prefix("__COMPILE_FAIL__") {
+                    let (m, s) = rest.split_once("__MS__").unwrap_or((rest, "0"));
+                    (m.to_string(), s.parse::<u64>().unwrap_or(0))
+                } else {
+                    (err, 0)
+                };
+                let diags = parse_diagnostics(&language, &msg);
+                Ok(ExecutionMetrics {
+                    language,
+                    compiler: String::new(),
+                    version: String::new(),
+                    flags: String::new(),
+                    compile_ms: ms,
+                    run_ms: 0,
+                    run_delta_pct: None,
+                    peak_memory_bytes: 0,
+                    exit_code: 1,
+                    stdout: String::new(),
+                    stderr: msg,
+                    diagnostics: diags,
+                    timed_out: false,
+                })
+            }
+        }
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub fn stop_execution(state: State<'_, RunnerState>) {
+    state.cancel_flag.store(true, Ordering::Relaxed);
+    if let Ok(mut guard) = state.live_stdin.lock() {
+        *guard = None;
+    }
+    let _ = &state.active_job;
+}
+
+fn tests_file_path(workspace_root: &str) -> PathBuf {
+    let dir = Path::new(workspace_root).join(".polyforge");
+    let _ = fs::create_dir_all(&dir);
+    dir.join("tests.json")
+}
+
+#[tauri::command]
+pub async fn load_test_cases(workspace_root: String) -> Result<Vec<TestCase>, String> {
+    tokio::task::spawn_blocking(move || {
+        let p = tests_file_path(&workspace_root);
+        if !p.exists() {
+            return Ok(Vec::new());
+        }
+        let raw = fs::read_to_string(p).unwrap_or_default();
+        Ok(serde_json::from_str(&raw).unwrap_or_default())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn save_test_cases(workspace_root: String, cases: Vec<TestCase>) -> Result<(), String> {
+    tokio::task::spawn_blocking(move || {
+        let p = tests_file_path(&workspace_root);
+        let json = serde_json::to_string_pretty(&cases).map_err(|e| e.to_string())?;
+        fs::write(p, json).map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+fn normalize_output(s: &str) -> String {
+    s.replace("\r\n", "\n")
+        .lines()
+        .map(|l| l.trim_end())
+        .collect::<Vec<_>>()
+        .join("\n")
+        .trim_end()
+        .to_string()
+}
+
+#[tauri::command]
+pub async fn run_batch_tests(
+    file_path: String,
+    language: String,
+    workspace_root: String,
+    cases: Vec<TestCase>,
+) -> Result<Vec<TestCaseResult>, String> {
+    tokio::task::spawn_blocking(move || {
+        let (run_exe, run_args, _compile_ms, _c, _v, _f, _w) =
+            compile_if_needed(&file_path, &language, &workspace_root)
+                .map_err(|e| e.replace("__COMPILE_FAIL__", ""))?;
+
+        let handles: Vec<_> = cases
+            .into_iter()
+            .map(|tc| {
+                let exe = run_exe.clone();
+                let args = run_args.clone();
+                let cwd = workspace_root.clone();
+                std::thread::spawn(move || {
+                    match run_with_job_object(&exe, &args, &cwd, &tc.stdin, 3_000, None) {
+                        Ok((stdout, stderr, exit_code, run_ms, peak_mem, timed_out)) => {
+                            let passed = !timed_out
+                                && exit_code == 0
+                                && normalize_output(&stdout) == normalize_output(&tc.expected_stdout);
+                            TestCaseResult {
+                                id: tc.id,
+                                name: tc.name,
+                                passed,
+                                actual_stdout: stdout,
+                                expected_stdout: tc.expected_stdout,
+                                stderr,
+                                run_ms,
+                                peak_memory_bytes: peak_mem,
+                                exit_code,
+                                timed_out,
+                            }
+                        }
+                        Err(e) => TestCaseResult {
+                            id: tc.id,
+                            name: tc.name,
+                            passed: false,
+                            actual_stdout: String::new(),
+                            expected_stdout: tc.expected_stdout,
+                            stderr: e,
+                            run_ms: 0,
+                            peak_memory_bytes: 0,
+                            exit_code: -1,
+                            timed_out: false,
+                        },
+                    }
+                })
+            })
+            .collect();
+
+        let results: Vec<TestCaseResult> = handles.into_iter().filter_map(|h| h.join().ok()).collect();
+        Ok(results)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn run_both_compare(
+    left_path: String,
+    left_lang: String,
+    right_path: String,
+    right_lang: String,
+    workspace_root: String,
+    stdin_data: Option<String>,
+) -> Result<RunBothResult, String> {
+    let stdin = stdin_data.unwrap_or_default();
+    let ws1 = workspace_root.clone();
+    let ws2 = workspace_root;
+    let s1 = stdin.clone();
+    let s2 = stdin;
+
+    let (l_res, r_res) = tokio::join!(
+        tokio::task::spawn_blocking(move || execute_single_sync(&left_path, &left_lang, &ws1, &s1, 15_000, None)),
+        tokio::task::spawn_blocking(move || execute_single_sync(&right_path, &right_lang, &ws2, &s2, 15_000, None)),
+    );
+
+    let left = l_res.map_err(|e| e.to_string())?;
+    let right = r_res.map_err(|e| e.to_string())?;
+    let outputs_match = normalize_output(&left.stdout) == normalize_output(&right.stdout);
+
+    let faster = if left.run_ms > 0 && right.run_ms > 0 {
+        if left.run_ms <= right.run_ms {
+            format!("{} {:.1}× faster", left.language.to_uppercase(), right.run_ms as f64 / left.run_ms as f64)
+        } else {
+            format!("{} {:.1}× faster", right.language.to_uppercase(), left.run_ms as f64 / right.run_ms as f64)
+        }
+    } else {
+        "Timing captured".into()
+    };
+
+    let ram = if left.peak_memory_bytes > 0 && right.peak_memory_bytes > 0 {
+        if left.peak_memory_bytes <= right.peak_memory_bytes {
+            format!(" · {:.1}× less RAM", right.peak_memory_bytes as f64 / left.peak_memory_bytes as f64)
+        } else {
+            format!(" · {:.1}× less RAM", left.peak_memory_bytes as f64 / right.peak_memory_bytes as f64)
+        }
+    } else {
+        String::new()
+    };
+
+    Ok(RunBothResult {
+        left,
+        right,
+        outputs_match,
+        summary: format!("{}{}", faster, ram),
+    })
+}

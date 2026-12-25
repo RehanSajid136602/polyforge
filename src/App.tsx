@@ -1,0 +1,1340 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { Channel, invoke } from "@tauri-apps/api/core";
+import { open as dialogOpen, save as dialogSave } from "@tauri-apps/plugin-dialog";
+import {
+  Bug,
+  Camera,
+  Check,
+  ChevronRight,
+  Copy,
+  FileCode2,
+  Files,
+  FolderGit2,
+  Play,
+  Search,
+  Settings,
+  X,
+  Zap,
+} from "lucide-react";
+import { TitleBar } from "./components/TitleBar";
+import { WelcomeLaunchpad } from "./components/WelcomeLaunchpad";
+import { CodeEditor } from "./components/CodeEditor";
+import { ExplorerPane } from "./components/ExplorerPane";
+import { SearchPane } from "./components/SearchPane";
+import { GitPane } from "./components/GitPane";
+import { SplitDiffView } from "./components/SplitDiffView";
+import { TerminalPane } from "./components/TerminalPane";
+import { CommandPalette, type PaletteCommand } from "./components/CommandPalette";
+import { SettingsView } from "./components/SettingsView";
+import { TestsDrawer } from "./components/TestsDrawer";
+import { DebugControlPill, DebugPane } from "./components/DebugPane";
+import { FloatingHintButton } from "./components/FloatingHintButton";
+import { CustomSelect } from "./components/settings/controls";
+import {
+  CheckmarkDraw,
+  NumberOdometer,
+  ToastStack,
+  type ToastItem,
+} from "./components/ui/MotionPrimitives";
+import {
+  baseName,
+  detectLanguageFromPath,
+  dirName,
+  formatBytes,
+  formatDuration,
+  isRunnableLanguage,
+  LANGUAGE_META,
+} from "./lib/languages";
+import { buildMarkdownRepro, renderProofCardPng } from "./lib/proofCard";
+import {
+  DEFAULT_SETTINGS,
+  type AppSettings,
+  type CompilerDiagnostic,
+  type DockTab,
+  type ExecutionMetrics,
+  type FileEntry,
+  type GitRepoStatus,
+  type LanguageId,
+  type OpenTab,
+  type RailView,
+  type RecentWorkspace,
+  type RunBothResult,
+  type RunStreamEvent,
+  type TestCase,
+  type TestCaseResult,
+  type ToolchainInfo,
+} from "./lib/types";
+
+export default function App() {
+  const [workspaceRoot, setWorkspaceRoot] = useState<string | null>(null);
+  const [mode, setMode] = useState<"welcome" | "workspace" | "settings">("welcome");
+  const [railView, setRailView] = useState<RailView>("explorer");
+  const [sidebarOpen, setSidebarOpen] = useState(true);
+  const [sidebarWidth, setSidebarWidth] = useState(228);
+  const [dockOpen, setDockOpen] = useState(true);
+  const [dockHeight, setDockHeight] = useState(210);
+  const [dockTab, setDockTab] = useState<DockTab>("terminal");
+
+  const [entries, setEntries] = useState<FileEntry[]>([]);
+  const [allFiles, setAllFiles] = useState<string[]>([]);
+  const [tabs, setTabs] = useState<OpenTab[]>([]);
+  const [activeTabPath, setActiveTabPath] = useState<string | null>(null);
+  const [cursor, setCursor] = useState({ line: 1, col: 1 });
+  const [jumpToLine, setJumpToLine] = useState<{ line: number; seq: number } | null>(null);
+
+  const [recents, setRecents] = useState<RecentWorkspace[]>([]);
+  const [toolchains, setToolchains] = useState<ToolchainInfo[]>([]);
+  const [settings, setSettings] = useState<AppSettings>(DEFAULT_SETTINGS);
+  const [gitStatus, setGitStatus] = useState<GitRepoStatus | null>(null);
+
+  // Palette & Debug
+  const [paletteOpen, setPaletteOpen] = useState(false);
+  const [paletteTab, setPaletteTab] = useState<"files" | "commands">("files");
+  const [debugActive, setDebugActive] = useState(false);
+
+  // Execution X-Ray & Interactive Output stdin
+  const [isRunning, setIsRunning] = useState(false);
+  const [outputLog, setOutputLog] = useState("");
+  const [stdinDraft, setStdinDraft] = useState("");
+  const [lastMetrics, setLastMetrics] = useState<ExecutionMetrics | null>(null);
+  const [diagnostics, setDiagnostics] = useState<CompilerDiagnostic[]>([]);
+  const outputRef = useRef<HTMLDivElement>(null);
+  const stdinInputRef = useRef<HTMLInputElement>(null);
+  const stickyBottomRef = useRef(true);
+
+  // Batch Tests
+  const [testCases, setTestCases] = useState<TestCase[]>([]);
+  const [testResults, setTestResults] = useState<TestCaseResult[]>([]);
+  const [testsRunning, setTestsRunning] = useState(false);
+
+  // Split Side-by-Side ("Run Both")
+  const [splitOpen, setSplitOpen] = useState(false);
+  const [rightTabPath, setRightTabPath] = useState<string | null>(null);
+  const [compareStdin, setCompareStdin] = useState("");
+  const [bothResult, setBothResult] = useState<RunBothResult | null>(null);
+  const [bothRunning, setBothRunning] = useState(false);
+
+  // Proof Card Modal & Depth-Stacked Toast Deck
+  const [proofPreviewUrl, setProofPreviewUrl] = useState<string | null>(null);
+  const [toasts, setToasts] = useState<ToastItem[]>([]);
+
+  const resizeRef = useRef<{ kind: "sidebar" | "dock"; start: number; orig: number } | null>(null);
+
+  const showToast = useCallback((msg: string) => {
+    const id = Date.now() + Math.floor(Math.random() * 1000);
+    setToasts((prev) => [...prev.slice(-2), { id, message: msg }]);
+    setTimeout(() => {
+      setToasts((prev) => prev.filter((t) => t.id !== id));
+    }, 2800);
+  }, []);
+
+  const activeTab = useMemo(
+    () => tabs.find((t) => t.path === activeTabPath) || null,
+    [tabs, activeTabPath]
+  );
+  const rightTab = useMemo(
+    () => tabs.find((t) => t.path === rightTabPath) || activeTab,
+    [tabs, rightTabPath, activeTab]
+  );
+
+  const activeLanguage: LanguageId = activeTab ? activeTab.language : "text";
+  const activeToolchain = useMemo(
+    () => toolchains.find((t) => t.id === activeLanguage),
+    [toolchains, activeLanguage]
+  );
+
+  const refreshToolchains = useCallback(
+    (ws?: string | null) => {
+      invoke<ToolchainInfo[]>("detect_toolchains", { workspaceRoot: ws ?? workspaceRoot ?? undefined })
+        .then(setToolchains)
+        .catch(() => {});
+    },
+    [workspaceRoot]
+  );
+
+  const refreshExplorer = useCallback(async (root: string) => {
+    const [tree, flat] = await Promise.all([
+      invoke<FileEntry[]>("list_dir_tree", { root, maxDepth: 5 }),
+      invoke<string[]>("list_workspace_files", { root }),
+    ]);
+    setEntries(tree);
+    setAllFiles(flat);
+  }, []);
+
+  const refreshGit = useCallback(async (root: string) => {
+    const st = await invoke<GitRepoStatus>("git_status", { cwd: root }).catch(() => null);
+    setGitStatus(st);
+  }, []);
+
+  // Boot: load state & detect toolchains
+  useEffect(() => {
+    invoke<{ recentWorkspaces: RecentWorkspace[]; settings: Partial<AppSettings> }>("load_app_state")
+      .then((data) => {
+        setRecents(data.recentWorkspaces || []);
+        if (data.settings && typeof data.settings === "object") {
+          setSettings({ ...DEFAULT_SETTINGS, ...data.settings });
+        }
+      })
+      .catch(() => {});
+    refreshToolchains(null);
+  }, []);
+
+  // Resizable splitter drag listeners
+  useEffect(() => {
+    const onMove = (e: MouseEvent) => {
+      if (!resizeRef.current) return;
+      if (resizeRef.current.kind === "sidebar") {
+        const next = Math.max(160, Math.min(420, resizeRef.current.orig + (e.clientX - resizeRef.current.start)));
+        setSidebarWidth(next);
+      } else {
+        const next = Math.max(110, Math.min(480, resizeRef.current.orig - (e.clientY - resizeRef.current.start)));
+        setDockHeight(next);
+      }
+    };
+    const onUp = () => {
+      resizeRef.current = null;
+    };
+    window.addEventListener("mousemove", onMove);
+    window.addEventListener("mouseup", onUp);
+    return () => {
+      window.removeEventListener("mousemove", onMove);
+      window.removeEventListener("mouseup", onUp);
+    };
+  }, []);
+
+  const openWorkspace = useCallback(
+    async (root: string) => {
+      setWorkspaceRoot(root);
+      setMode("workspace");
+      await refreshExplorer(root);
+      refreshGit(root);
+      refreshToolchains(root);
+      invoke<RecentWorkspace[]>("record_recent_workspace", { path: root })
+        .then(setRecents)
+        .catch(() => {});
+      invoke<TestCase[]>("load_test_cases", { workspaceRoot: root })
+        .then(setTestCases)
+        .catch(() => {});
+    },
+    [refreshExplorer, refreshGit, refreshToolchains]
+  );
+
+  const openFile = useCallback(
+    async (filePath: string, jumpLine?: number) => {
+      const existing = tabs.find((t) => t.path === filePath && !t.isDiff);
+      if (existing) {
+        setActiveTabPath(filePath);
+        setMode("workspace");
+        if (jumpLine) setJumpToLine({ line: jumpLine, seq: Date.now() });
+        return;
+      }
+      const data = await invoke<{ path: string; content: string; eol: string; isBinary?: boolean }>(
+        "read_file_content",
+        { path: filePath }
+      );
+      const tab: OpenTab = {
+        path: data.path,
+        name: baseName(data.path),
+        content: data.content,
+        savedContent: data.content,
+        eol: data.eol,
+        language: detectLanguageFromPath(data.path),
+        isBinary: data.isBinary,
+      };
+      setTabs((prev) => [...prev, tab]);
+      setActiveTabPath(data.path);
+      if (!rightTabPath) setRightTabPath(data.path);
+      setMode("workspace");
+      if (jumpLine) setJumpToLine({ line: jumpLine, seq: Date.now() });
+    },
+    [tabs, rightTabPath]
+  );
+
+  const saveTab = useCallback(
+    async (tab: OpenTab | null) => {
+      if (!tab || tab.isDiff || tab.isBinary) return;
+      let content = tab.content;
+      if (settings.formatOnSave) {
+        content = content
+          .split("\n")
+          .map((l) => l.trimEnd())
+          .join("\n");
+      }
+      await invoke("write_file_content", { path: tab.path, content, eol: tab.eol });
+      setTabs((prev) =>
+        prev.map((t) => (t.path === tab.path ? { ...t, content, savedContent: content } : t))
+      );
+      if (workspaceRoot) refreshGit(workspaceRoot);
+    },
+    [settings.formatOnSave, workspaceRoot, refreshGit]
+  );
+
+  const pickFolder = useCallback(async (): Promise<string | null> => {
+    const sel = await dialogOpen({ directory: true, multiple: false });
+    return typeof sel === "string" ? sel : null;
+  }, []);
+
+  const pickFile = useCallback(async (): Promise<string | null> => {
+    const sel = await dialogOpen({ directory: false, multiple: false });
+    return typeof sel === "string" ? sel : null;
+  }, []);
+
+  const handleOpenFolder = useCallback(async () => {
+    const folder = await pickFolder();
+    if (folder) await openWorkspace(folder);
+  }, [pickFolder, openWorkspace]);
+
+  const handleOpenScratch = useCallback(
+    async (lang: string) => {
+      const filePath = await invoke<string>("create_scratch_file", { language: lang });
+      const dir = dirName(filePath);
+      setWorkspaceRoot(dir);
+      await refreshExplorer(dir);
+      await openFile(filePath);
+      refreshToolchains(dir);
+    },
+    [refreshExplorer, openFile, refreshToolchains]
+  );
+
+  const handleRun = useCallback(async () => {
+    if (!activeTab || !isRunnableLanguage(activeTab.language)) {
+      showToast("Open a C, C++, C#, Python, or Java file to run.");
+      return;
+    }
+    if (settings.autoSaveOnRun && activeTab.content !== activeTab.savedContent) {
+      await saveTab(activeTab);
+    }
+    setIsRunning(true);
+    setDockOpen(true);
+    setDockTab("output");
+    setOutputLog(`Running ${activeTab.name}…\n`);
+    setDiagnostics([]);
+
+    const ch = new Channel<RunStreamEvent>();
+    ch.onmessage = (ev) => {
+      if (ev.stream === "stdout" || ev.stream === "stderr") {
+        setOutputLog((prev) => prev + ev.text);
+      }
+      if (ev.diagnostics) {
+        setDiagnostics(ev.diagnostics);
+      }
+      if (ev.metrics) {
+        setLastMetrics(ev.metrics);
+      }
+    };
+
+    try {
+      const metrics = await invoke<ExecutionMetrics>("run_code", {
+        filePath: activeTab.path,
+        language: activeTab.language,
+        workspaceRoot: workspaceRoot || dirName(activeTab.path),
+        stdinData: "",
+        onEvent: ch,
+      });
+      setLastMetrics(metrics);
+      setDiagnostics(metrics.diagnostics || []);
+      if (metrics.diagnostics?.length) {
+        setDockTab("problems");
+      }
+    } catch (e) {
+      setOutputLog((prev) => prev + `\n[Error] ${String(e)}\n`);
+    } finally {
+      setIsRunning(false);
+    }
+  }, [activeTab, settings.autoSaveOnRun, saveTab, workspaceRoot, showToast]);
+
+  const handleBuild = useCallback(async () => {
+    if (!activeTab || !isRunnableLanguage(activeTab.language)) return;
+    if (activeTab.content !== activeTab.savedContent) await saveTab(activeTab);
+    setIsRunning(true);
+    setDockOpen(true);
+    setDockTab("output");
+    setOutputLog(`Building ${activeTab.name}…\n`);
+    try {
+      const metrics = await invoke<ExecutionMetrics>("build_code", {
+        filePath: activeTab.path,
+        language: activeTab.language,
+        workspaceRoot: workspaceRoot || dirName(activeTab.path),
+      });
+      setLastMetrics(metrics);
+      setDiagnostics(metrics.diagnostics || []);
+      setOutputLog((prev) => prev + metrics.stdout + metrics.stderr);
+    } finally {
+      setIsRunning(false);
+    }
+  }, [activeTab, saveTab, workspaceRoot]);
+
+  const handleStop = useCallback(() => {
+    invoke("stop_execution").catch(() => {});
+    setIsRunning(false);
+    setDebugActive(false);
+  }, []);
+
+  const handleEject = useCallback(async () => {
+    if (!activeTab || !workspaceRoot) return;
+    try {
+      const msg = await invoke<string>("eject_project", {
+        filePath: activeTab.path,
+        language: activeTab.language,
+        workspaceRoot,
+      });
+      showToast(`Ejected: ${baseName(msg)}`);
+      refreshExplorer(workspaceRoot);
+    } catch (e) {
+      showToast(String(e));
+    }
+  }, [activeTab, workspaceRoot, refreshExplorer, showToast]);
+
+  const handleRunTests = useCallback(async () => {
+    if (!activeTab || !workspaceRoot) return;
+    if (activeTab.content !== activeTab.savedContent) await saveTab(activeTab);
+    setTestsRunning(true);
+    try {
+      const res = await invoke<TestCaseResult[]>("run_batch_tests", {
+        filePath: activeTab.path,
+        language: activeTab.language,
+        workspaceRoot,
+        cases: testCases,
+      });
+      setTestResults(res);
+    } catch (e) {
+      showToast(`Test run failed: ${String(e)}`);
+    } finally {
+      setTestsRunning(false);
+    }
+  }, [activeTab, workspaceRoot, testCases, saveTab, showToast]);
+
+  const handleRunBoth = useCallback(async () => {
+    if (!activeTab || !rightTab || !workspaceRoot) return;
+    setBothRunning(true);
+    try {
+      const res = await invoke<RunBothResult>("run_both_compare", {
+        leftPath: activeTab.path,
+        leftLang: activeTab.language,
+        rightPath: rightTab.path,
+        rightLang: rightTab.language,
+        workspaceRoot,
+        stdinData: compareStdin,
+      });
+      setBothResult(res);
+    } finally {
+      setBothRunning(false);
+    }
+  }, [activeTab, rightTab, workspaceRoot, compareStdin]);
+
+  const handleExportProofCard = useCallback(async () => {
+    if (!activeTab) return;
+    const url = await renderProofCardPng({
+      fileName: activeTab.name,
+      language: activeTab.language,
+      code: activeTab.content,
+      metrics: lastMetrics,
+    });
+    setProofPreviewUrl(url);
+  }, [activeTab, lastMetrics]);
+
+  const updateSettings = useCallback(
+    (patch: Partial<AppSettings>) => {
+      setSettings((prev) => {
+        const next = { ...prev, ...patch };
+        // Never persist raw API keys into state.json (OS keyring only)
+        const safe = { ...next, aiApiKey: "" };
+        invoke("save_app_settings", { settings: safe }).catch(() => {});
+        return next;
+      });
+    },
+    []
+  );
+
+  // Refresh Git branch & status on window focus
+  useEffect(() => {
+    const onFocus = () => {
+      if (workspaceRoot) refreshGit(workspaceRoot);
+    };
+    window.addEventListener("focus", onFocus);
+    return () => window.removeEventListener("focus", onFocus);
+  }, [workspaceRoot, refreshGit]);
+
+  // Smart auto-scroll Output dock unless user manually scrolled up
+  useEffect(() => {
+    const el = outputRef.current;
+    if (el && stickyBottomRef.current) {
+      el.scrollTop = el.scrollHeight;
+    }
+  }, [outputLog, isRunning]);
+
+  const sendStdinLine = useCallback(
+    async (line: string) => {
+      if (!isRunning) return;
+      setOutputLog((prev) => `${prev}${prev && !prev.endsWith("\n") && !prev.endsWith(" ") ? " " : ""}${line}\n`);
+      setStdinDraft("");
+      stickyBottomRef.current = true;
+      await invoke("send_run_stdin", { data: `${line}\n` }).catch(() => {});
+    },
+    [isRunning]
+  );
+
+  // Global keyboard shortcuts
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") {
+        e.preventDefault();
+        setPaletteTab("files");
+        setPaletteOpen(true);
+      } else if ((e.ctrlKey || e.metaKey) && e.shiftKey && e.key.toLowerCase() === "p") {
+        e.preventDefault();
+        setPaletteTab("commands");
+        setPaletteOpen(true);
+      } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "o") {
+        e.preventDefault();
+        handleOpenFolder();
+      } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "n" && !e.shiftKey) {
+        e.preventDefault();
+        handleOpenScratch("cpp");
+      } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "s" && !e.shiftKey) {
+        e.preventDefault();
+        saveTab(activeTab);
+      } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "w" && activeTabPath) {
+        e.preventDefault();
+        setTabs((prev) => {
+          const rest = prev.filter((t) => t.path !== activeTabPath);
+          setActiveTabPath(rest.length ? rest[rest.length - 1].path : null);
+          return rest;
+        });
+      } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "b" && !e.shiftKey) {
+        e.preventDefault();
+        setSidebarOpen((v) => !v);
+      } else if ((e.ctrlKey || e.metaKey) && e.key === "`") {
+        e.preventDefault();
+        setDockOpen((v) => !v);
+      } else if ((e.ctrlKey || e.metaKey) && e.key === ",") {
+        e.preventDefault();
+        setMode("settings");
+      } else if ((e.ctrlKey || e.metaKey) && e.key === "F5") {
+        e.preventDefault();
+        handleRun();
+      } else if ((e.ctrlKey || e.metaKey) && e.shiftKey && e.key.toLowerCase() === "b") {
+        e.preventDefault();
+        handleBuild();
+      } else if (e.shiftKey && e.key === "F5") {
+        e.preventDefault();
+        handleStop();
+      } else if (e.key === "F5") {
+        e.preventDefault();
+        setDebugActive((v) => !v);
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [handleOpenFolder, handleOpenScratch, handleRun, handleBuild, handleStop]);
+
+  const commands: PaletteCommand[] = useMemo(
+    () => [
+      { id: "run", label: "Run Active File", shortcut: "Ctrl+F5", action: handleRun },
+      { id: "build", label: "Build Active File", shortcut: "Ctrl+Shift+B", action: handleBuild },
+      { id: "open-folder", label: "Open Folder", shortcut: "Ctrl+O", action: handleOpenFolder },
+      { id: "split", label: "Toggle Side-by-Side (Run Both)", action: () => setSplitOpen((v) => !v) },
+      { id: "eject", label: "Eject Project (CMakeLists / .csproj / pom.xml)", action: handleEject },
+      { id: "proof", label: "Export Proof Card (PNG / Markdown)", action: handleExportProofCard },
+      { id: "settings", label: "Open Settings", shortcut: "Ctrl+,", action: () => setMode("settings") },
+      { id: "welcome", label: "Go to Welcome Launchpad", action: () => setMode("welcome") },
+    ],
+    [handleRun, handleBuild, handleOpenFolder, handleEject, handleExportProofCard]
+  );
+
+  // Extract breadcrumb segments
+  const breadcrumbs = useMemo(() => {
+    if (!activeTab) return [];
+    const rel =
+      workspaceRoot && activeTab.path.startsWith(workspaceRoot)
+        ? activeTab.path.slice(workspaceRoot.length).replace(/^[\\/]/, "")
+        : activeTab.name;
+    return rel.split(/[\\/]/);
+  }, [activeTab, workspaceRoot]);
+
+  const ejectLabel =
+    activeLanguage === "c" || activeLanguage === "cpp"
+      ? "CMakeLists.txt"
+      : activeLanguage === "csharp"
+        ? ".csproj"
+        : activeLanguage === "java"
+          ? "pom.xml"
+          : null;
+
+  return (
+    <div className="h-screen w-screen flex flex-col bg-[#0D0F12] text-[#ECEFF4] overflow-hidden">
+      {/* 42px Frameless Windows 11 Title Bar */}
+      <TitleBar
+        workspaceName={workspaceRoot ? baseName(workspaceRoot) : null}
+        branch={gitStatus?.isRepo ? gitStatus.branch || null : null}
+        dirty={Boolean(gitStatus?.dirty)}
+        activeLanguage={activeLanguage}
+        activeToolchain={activeToolchain}
+        isRunning={isRunning}
+        showWorkspaceControls={mode === "workspace"}
+        sidebarOpen={sidebarOpen}
+        dockOpen={dockOpen}
+        splitOpen={splitOpen}
+        onOpenFolder={handleOpenFolder}
+        onGoWelcome={() => setMode("welcome")}
+        onOpenPalette={() => {
+          setPaletteTab("files");
+          setPaletteOpen(true);
+        }}
+        onRun={handleRun}
+        onDebug={() => {
+          setDebugActive((v) => !v);
+          setRailView("debug");
+          setSidebarOpen(true);
+        }}
+        onBuild={handleBuild}
+        onStop={handleStop}
+        onToggleSidebar={() => setSidebarOpen((v) => !v)}
+        onToggleDock={() => setDockOpen((v) => !v)}
+        onToggleSplit={() => setSplitOpen((v) => !v)}
+        onOpenSettings={() => setMode((m) => (m === "settings" ? "workspace" : "settings"))}
+        onExportProofCard={handleExportProofCard}
+      />
+
+      {/* Debug Floating Control Pill */}
+      {debugActive && mode === "workspace" && (
+        <DebugControlPill
+          onContinue={() => showToast("Debug Continue")}
+          onStepOver={() => showToast("Step Over")}
+          onStepInto={() => showToast("Step Into")}
+          onStepOut={() => showToast("Step Out")}
+          onRestart={() => showToast("Restart Debug")}
+          onStop={() => setDebugActive(false)}
+        />
+      )}
+
+      {/* Main Content Area */}
+      {mode === "welcome" ? (
+        <WelcomeLaunchpad
+          recents={recents}
+          toolchains={toolchains}
+          onNewFile={() => handleOpenScratch("cpp")}
+          onOpenFolder={handleOpenFolder}
+          onCreateProject={async (name, parent) => {
+            const projPath = await invoke<string>("create_new_project", { name, parentDir: parent });
+            await openWorkspace(projPath);
+          }}
+          onPickFolder={pickFolder}
+          onCloneRepo={async (url, dest) => {
+            const cloned = await invoke<string>("git_clone", { url, destDir: dest });
+            await openWorkspace(cloned);
+          }}
+          onOpenRecent={openWorkspace}
+          onRemoveRecent={async (p) => {
+            const updated = await invoke<RecentWorkspace[]>("remove_recent_workspace", { path: p });
+            setRecents(updated);
+          }}
+          onOpenToolchainSettings={() => setMode("settings")}
+          onOpenScratch={handleOpenScratch}
+        />
+      ) : mode === "settings" ? (
+        <SettingsView
+          settings={settings}
+          toolchains={toolchains}
+          onUpdateSettings={updateSettings}
+          onRescanToolchains={() => refreshToolchains(workspaceRoot)}
+          onPickPath={pickFile}
+          onClose={() => setMode(workspaceRoot ? "workspace" : "welcome")}
+        />
+      ) : (
+        <div className="flex-1 flex min-h-0 overflow-hidden">
+          {/* Slim 44px Left Icon Rail */}
+          <nav className="w-[44px] shrink-0 bg-[#13161C] border-r border-[#222731] flex flex-col items-center justify-between py-2">
+            <div className="flex flex-col items-center gap-1">
+              {[
+                { id: "explorer" as RailView, icon: Files, label: "Explorer" },
+                { id: "search" as RailView, icon: Search, label: "Search" },
+                { id: "git" as RailView, icon: FolderGit2, label: "Source Control" },
+                { id: "debug" as RailView, icon: Bug, label: "Debug" },
+              ].map((item) => {
+                const Icon = item.icon;
+                const active = sidebarOpen && railView === item.id;
+                return (
+                  <button
+                    key={item.id}
+                    onClick={() => {
+                      if (active) setSidebarOpen(false);
+                      else {
+                        setRailView(item.id);
+                        setSidebarOpen(true);
+                      }
+                    }}
+                    title={item.label}
+                    aria-label={item.label}
+                    className={`relative w-[32px] h-[32px] rounded-lg flex items-center justify-center transition-colors cursor-pointer ${
+                      active
+                        ? "bg-[#1C2028] text-[#ECEFF4]"
+                        : "text-[#7A8294] hover:text-[#ECEFF4] hover:bg-[#1C2028]/60"
+                    }`}
+                  >
+                    {active && (
+                      <span className="absolute left-0 top-1.5 bottom-1.5 w-[2px] rounded-r bg-[#22C55E]" />
+                    )}
+                    <Icon size={16} strokeWidth={1.5} />
+                    {item.id === "git" && gitStatus?.files.length ? (
+                      <span className="absolute top-1 right-1 w-1.5 h-1.5 rounded-full bg-[#F59E0B]" />
+                    ) : null}
+                  </button>
+                );
+              })}
+            </div>
+
+            <button
+              onClick={() => setMode("settings")}
+              title="Settings (Ctrl+,)"
+              aria-label="Settings"
+              className="w-[32px] h-[32px] rounded-lg flex items-center justify-center text-[#7A8294] hover:text-[#ECEFF4] hover:bg-[#1C2028]/60 transition-colors cursor-pointer"
+            >
+              <Settings size={16} strokeWidth={1.5} />
+            </button>
+          </nav>
+
+          {/* Collapsible Left Drawer */}
+          {sidebarOpen && (
+            <>
+              <aside
+                style={{ width: sidebarWidth }}
+                className="shrink-0 min-h-0 flex flex-col bg-[#15181E] border-r border-[#222731] overflow-hidden"
+              >
+                {railView === "explorer" && (
+                  <ExplorerPane
+                    root={workspaceRoot}
+                    entries={entries}
+                    activePath={activeTabPath}
+                    onOpenFile={(p) => openFile(p)}
+                    onRefresh={() => workspaceRoot && refreshExplorer(workspaceRoot)}
+                    onCreate={(path, isDir) => invoke("create_entry", { path, isDir })}
+                    onRename={async (oldPath, newPath) => {
+                      await invoke("rename_entry", { oldPath, newPath });
+                      setTabs((prev) =>
+                        prev.map((t) =>
+                          t.path === oldPath
+                            ? {
+                                ...t,
+                                path: newPath,
+                                name: baseName(newPath),
+                                language: detectLanguageFromPath(newPath),
+                              }
+                            : t
+                        )
+                      );
+                      if (activeTabPath === oldPath) setActiveTabPath(newPath);
+                    }}
+                    onMove={async (sourcePath, targetDir) => {
+                      const moved = await invoke<string>("move_entry", { sourcePath, targetDir });
+                      setTabs((prev) =>
+                        prev.map((t) =>
+                          t.path === sourcePath ? { ...t, path: moved, name: baseName(moved) } : t
+                        )
+                      );
+                      if (activeTabPath === sourcePath) setActiveTabPath(moved);
+                    }}
+                    onDelete={async (p) => {
+                      await invoke("delete_entry", { path: p });
+                      setTabs((prev) => prev.filter((t) => t.path !== p));
+                      if (activeTabPath === p) setActiveTabPath(null);
+                    }}
+                    onReveal={(p) => invoke("reveal_in_explorer", { path: p })}
+                    onOpenFolder={handleOpenFolder}
+                  />
+                )}
+                {railView === "search" && (
+                  <SearchPane
+                    root={workspaceRoot}
+                    onJumpToMatch={(p, line) => openFile(p, line)}
+                  />
+                )}
+                {railView === "git" && (
+                  <GitPane
+                    root={workspaceRoot}
+                    status={gitStatus}
+                    onRefresh={() => workspaceRoot && refreshGit(workspaceRoot)}
+                    onStage={async (rel) => {
+                      if (!workspaceRoot) return;
+                      await invoke("git_stage", { cwd: workspaceRoot, path: rel });
+                      refreshGit(workspaceRoot);
+                    }}
+                    onUnstage={async (rel) => {
+                      if (!workspaceRoot) return;
+                      await invoke("git_unstage", { cwd: workspaceRoot, path: rel });
+                      refreshGit(workspaceRoot);
+                    }}
+                    onCommit={async (msg) => {
+                      if (!workspaceRoot) return;
+                      await invoke("git_commit", { cwd: workspaceRoot, message: msg });
+                      showToast("Committed changes");
+                      refreshGit(workspaceRoot);
+                    }}
+                    onInit={async () => {
+                      if (!workspaceRoot) return;
+                      await invoke("git_init", { cwd: workspaceRoot });
+                      refreshGit(workspaceRoot);
+                    }}
+                    onOpenDiff={async (rel) => {
+                      if (!workspaceRoot) return;
+                      const pair = await invoke<{ original: string; modified: string; path: string }>(
+                        "git_diff_content",
+                        { cwd: workspaceRoot, relPath: rel }
+                      );
+                      const diffKey = `diff:${pair.path}`;
+                      setTabs((prev) => [
+                        ...prev.filter((t) => t.path !== diffKey),
+                        {
+                          path: diffKey,
+                          name: `${baseName(pair.path)} (Diff)`,
+                          content: pair.modified,
+                          savedContent: pair.modified,
+                          eol: "LF",
+                          language: detectLanguageFromPath(pair.path),
+                          isDiff: true,
+                          diffOriginal: pair.original,
+                        },
+                      ]);
+                      setActiveTabPath(diffKey);
+                    }}
+                  />
+                )}
+                {railView === "debug" && (
+                  <DebugPane active={debugActive} onStart={() => setDebugActive(true)} />
+                )}
+              </aside>
+              <div
+                onMouseDown={(e) => {
+                  resizeRef.current = { kind: "sidebar", start: e.clientX, orig: sidebarWidth };
+                }}
+                className="w-[3px] -ml-[1px] z-10 cursor-col-resize hover:bg-[#22C55E]/60 transition-colors"
+              />
+            </>
+          )}
+
+          {/* Center Editor + Bottom Dock */}
+          <div className="flex-1 flex flex-col min-w-0 overflow-hidden">
+            {/* 34px Tab Bar (smooth horizontal mouse-wheel scroll) */}
+            <div
+              onWheel={(e) => {
+                if (e.deltaY !== 0) {
+                  e.currentTarget.scrollLeft += e.deltaY;
+                }
+              }}
+              className="h-[34px] shrink-0 bg-[#15181E] border-b border-[#222731] flex items-center overflow-x-auto overflow-y-hidden"
+            >
+              {tabs.map((tab) => {
+                const isActive = tab.path === activeTabPath;
+                const isDirty = !tab.isDiff && tab.content !== tab.savedContent;
+                const meta = LANGUAGE_META[tab.language];
+                return (
+                  <div
+                    key={tab.path}
+                    onClick={() => setActiveTabPath(tab.path)}
+                    onAuxClick={(e) => {
+                      if (e.button === 1) {
+                        e.preventDefault();
+                        setTabs((prev) => prev.filter((t) => t.path !== tab.path));
+                        if (activeTabPath === tab.path) {
+                          const rest = tabs.filter((t) => t.path !== tab.path);
+                          setActiveTabPath(rest.length ? rest[rest.length - 1].path : null);
+                        }
+                      }
+                    }}
+                    className={`group h-full px-3 flex items-center gap-2 border-r border-[#222731] text-[12px] cursor-pointer shrink-0 transition-colors ${
+                      isActive
+                        ? "bg-[#0E1013] text-[#ECEFF4] border-t-2"
+                        : "bg-[#15181E] text-[#7A8294] hover:text-[#ECEFF4] border-t-2 border-t-transparent"
+                    }`}
+                    style={isActive ? { borderTopColor: meta.color } : undefined}
+                  >
+                    <span
+                      className="w-1.5 h-1.5 rounded-full shrink-0"
+                      style={{ backgroundColor: meta.color }}
+                    />
+                    <span>{tab.name}</span>
+                    {isDirty ? (
+                      <span className="w-1.5 h-1.5 rounded-full bg-[#F59E0B] group-hover:hidden" />
+                    ) : null}
+                    <button
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        setTabs((prev) => prev.filter((t) => t.path !== tab.path));
+                        if (activeTabPath === tab.path) {
+                          const rest = tabs.filter((t) => t.path !== tab.path);
+                          setActiveTabPath(rest.length ? rest[rest.length - 1].path : null);
+                        }
+                      }}
+                      className={`p-0.5 rounded hover:bg-[#242933] text-[#7A8294] hover:text-[#ECEFF4] cursor-pointer ${
+                        isDirty ? "hidden group-hover:flex" : "flex"
+                      }`}
+                    >
+                      <X size={11} />
+                    </button>
+                  </div>
+                );
+              })}
+            </div>
+
+            {/* 24px Breadcrumbs + Eject Action */}
+            {activeTab && (
+              <div className="h-[24px] shrink-0 px-3 bg-[#0E1013] border-b border-[#1A1E26] flex items-center justify-between text-[11px] font-mono-tabular text-[#7A8294]">
+                <div className="flex items-center gap-1 min-w-0 truncate">
+                  {breadcrumbs.map((seg, i) => (
+                    <span key={i} className="flex items-center gap-1">
+                      {i > 0 && <ChevronRight size={11} className="text-[#4B5263]" />}
+                      <span className={i === breadcrumbs.length - 1 ? "text-[#ECEFF4]" : ""}>
+                        {seg}
+                      </span>
+                    </span>
+                  ))}
+                </div>
+                {ejectLabel && (
+                  <button
+                    onClick={handleEject}
+                    className="text-[10.5px] text-[#7A8294] hover:text-[#22C55E] transition-colors cursor-pointer"
+                    title={`Eject project to ${ejectLabel}`}
+                  >
+                    Eject → {ejectLabel}
+                  </button>
+                )}
+              </div>
+            )}
+
+            {/* Split Side-by-Side "Run Both" Banner */}
+            {splitOpen && (
+              <div className="px-3 py-1.5 bg-[#13161C] border-b border-[#222731] flex items-center justify-between gap-3 text-[11.5px]">
+                <div className="flex items-center gap-2">
+                  <Zap size={13} className="text-[#22C55E]" />
+                  <span className="font-medium text-[#ECEFF4]">Polyglot Compare</span>
+                  <input
+                    value={compareStdin}
+                    onChange={(e) => setCompareStdin(e.target.value)}
+                    placeholder="Shared stdin…"
+                    className="h-[22px] w-[160px] px-2 rounded bg-[#0D0F12] border border-[#242933] text-[11px] font-mono-tabular text-[#ECEFF4] focus:outline-none focus:border-[#22C55E]"
+                  />
+                  <CustomSelect
+                    ariaLabel="Compare right pane file"
+                    size="sm"
+                    value={rightTabPath || ""}
+                    onChange={(v) => setRightTabPath(String(v))}
+                    options={tabs
+                      .filter((t) => !t.isDiff)
+                      .map((t) => ({ value: t.path, label: `Right: ${t.name}` }))}
+                  />
+                </div>
+                <div className="flex items-center gap-2">
+                  {bothResult && (
+                    <>
+                      <span
+                        className={`px-2 py-0.5 rounded-full text-[10.5px] font-mono-tabular ${
+                          bothResult.outputsMatch
+                            ? "bg-[#003915] text-[#6BFF8F]"
+                            : "bg-[#3B1211] text-[#FFB4AD]"
+                        }`}
+                      >
+                        {bothResult.outputsMatch ? "Outputs Match ✓" : "Diff Detected"}
+                      </span>
+                      <span className="text-[11px] font-mono-tabular text-[#ECEFF4]">
+                        {bothResult.summary}
+                      </span>
+                    </>
+                  )}
+                  <button
+                    disabled={bothRunning}
+                    onClick={handleRunBoth}
+                    className="keycap-emerald h-[24px] px-2.5 rounded-lg text-[11px] font-semibold flex items-center gap-1 cursor-pointer"
+                  >
+                    <Play size={10} fill="currentColor" />
+                    {bothRunning ? "Running…" : "Run Both"}
+                  </button>
+                </div>
+              </div>
+            )}
+
+            {/* Editor Canvas */}
+            <div className="flex-1 min-h-0 flex overflow-hidden">
+              {!activeTab ? (
+                <div className="flex-1 bg-[#0E1013] flex flex-col items-center justify-center gap-4 text-center px-6">
+                  <div className="text-[15px] font-semibold text-[#ECEFF4]">PolyForge</div>
+                  <div className="flex flex-wrap items-center justify-center gap-3 text-[12px] text-[#7A8294]">
+                    <span className="flex items-center gap-1.5"><span className="keycap-badge">Ctrl+K</span> Command Palette</span>
+                    <span className="flex items-center gap-1.5"><span className="keycap-badge">Ctrl+O</span> Open Folder</span>
+                    <span className="flex items-center gap-1.5"><span className="keycap-badge">Ctrl+N</span> New Scratch File</span>
+                  </div>
+                </div>
+              ) : activeTab.isBinary ? (
+                <div className="flex-1 bg-[#0E1013] flex flex-col items-center justify-center gap-2 text-center px-6">
+                  <div className="text-[13.5px] font-medium text-[#ECEFF4]">Binary file — cannot display in editor</div>
+                  <div className="text-[12px] font-mono-tabular text-[#8E97A8]">{activeTab.name}</div>
+                </div>
+              ) : activeTab.isDiff ? (
+                <SplitDiffView
+                  filePath={activeTab.path}
+                  original={activeTab.diffOriginal || ""}
+                  modified={activeTab.content}
+                />
+              ) : (
+                <>
+                  <div className="flex-1 min-w-0 h-full">
+                    <CodeEditor
+                      value={activeTab.content}
+                      language={activeTab.language}
+                      fontSize={settings.fontSize}
+                      lineHeight={settings.lineHeight}
+                      tabSize={settings.tabSize}
+                      wordWrap={settings.wordWrap}
+                      diagnostics={diagnostics}
+                      inlineHintsEnabled={settings.inlineErrorHints}
+                      jumpToLine={jumpToLine}
+                      onChange={(val) =>
+                        setTabs((prev) =>
+                          prev.map((t) => (t.path === activeTab.path ? { ...t, content: val } : t))
+                        )
+                      }
+                      onCursorChange={(line, col) => setCursor({ line, col })}
+                      onSave={() => saveTab(activeTab)}
+                    />
+                  </div>
+                  {splitOpen && rightTab && !rightTab.isDiff && (
+                    <div className="flex-1 min-w-0 h-full border-l border-[#222731]">
+                      <CodeEditor
+                        value={rightTab.content}
+                        language={rightTab.language}
+                        fontSize={settings.fontSize}
+                        lineHeight={settings.lineHeight}
+                        tabSize={settings.tabSize}
+                        wordWrap={settings.wordWrap}
+                        onChange={(val) =>
+                          setTabs((prev) =>
+                            prev.map((t) => (t.path === rightTab.path ? { ...t, content: val } : t))
+                          )
+                        }
+                        onSave={() => saveTab(rightTab)}
+                      />
+                    </div>
+                  )}
+                </>
+              )}
+            </div>
+
+            {/* Bottom Dock */}
+            {dockOpen && (
+              <>
+                <div
+                  onMouseDown={(e) => {
+                    resizeRef.current = { kind: "dock", start: e.clientY, orig: dockHeight };
+                  }}
+                  className="h-[3px] -mt-[1px] z-10 cursor-row-resize hover:bg-[#22C55E]/60 transition-colors"
+                />
+                <div
+                  style={{ height: dockHeight }}
+                  className="shrink-0 bg-[#13161C] border-t border-[#222731] flex flex-col overflow-hidden"
+                >
+                  <div className="h-[28px] pl-2.5 pr-3 border-b border-[#222731] flex items-center justify-between gap-2 min-w-0">
+                    <div className="flex items-center gap-1 shrink-0">
+                      {(
+                        [
+                          { id: "terminal", label: "Terminal" },
+                          { id: "output", label: "Output" },
+                          { id: "problems", label: `Problems${diagnostics.length ? ` (${diagnostics.length})` : ""}` },
+                          { id: "tests", label: `Tests${testCases.length ? ` (${testCases.length})` : ""}` },
+                          { id: "debug", label: "Debug Console" },
+                        ] as { id: DockTab; label: string }[]
+                      ).map((t) => (
+                        <button
+                          key={t.id}
+                          onClick={() => setDockTab(t.id)}
+                          className={`h-[22px] px-2 rounded-lg text-[11.5px] transition-colors cursor-pointer ${
+                            dockTab === t.id
+                              ? "bg-[#1C2028] text-[#ECEFF4] font-medium"
+                              : "text-[#7A8294] hover:text-[#ECEFF4]"
+                          }`}
+                        >
+                          {t.label}
+                        </button>
+                      ))}
+                    </div>
+
+                    {/* Live Execution X-Ray Telemetry Strip with Number Odometer & Checkmark Draw */}
+                    {lastMetrics && (
+                      <div className="flex items-center gap-2 pr-1 text-[11px] font-mono-tabular text-[#8E97A8] min-w-0 truncate shrink">
+                        <span className="inline-flex items-center gap-1">
+                          Compile <NumberOdometer value={formatDuration(lastMetrics.compileMs)} />
+                        </span>
+                        <span>·</span>
+                        <span className="text-[#ECEFF4] inline-flex items-center gap-1">
+                          Run <NumberOdometer value={formatDuration(lastMetrics.runMs)} />
+                          {typeof lastMetrics.runDeltaPct === "number" && (
+                            <span
+                              className={
+                                lastMetrics.runDeltaPct <= 0 ? "text-[#22C55E] ml-0.5" : "text-[#F59E0B] ml-0.5"
+                              }
+                            >
+                              ({lastMetrics.runDeltaPct > 0 ? "+" : ""}
+                              {lastMetrics.runDeltaPct.toFixed(0)}%)
+                            </span>
+                          )}
+                        </span>
+                        <span>·</span>
+                        <NumberOdometer value={formatBytes(lastMetrics.peakMemoryBytes)} />
+                        <span>·</span>
+                        <span
+                          className={`inline-flex items-center gap-1 ${
+                            lastMetrics.exitCode === 0 ? "text-[#22C55E]" : "text-[#FF5449]"
+                          }`}
+                        >
+                          {lastMetrics.exitCode === 0 && (
+                            <CheckmarkDraw size={11} color="#22C55E" />
+                          )}
+                          Exit <NumberOdometer value={String(lastMetrics.exitCode)} />
+                        </span>
+                      </div>
+                    )}
+                  </div>
+
+                  <div className="relative flex-1 min-h-0 overflow-hidden">
+                    <FloatingHintButton
+                      visible={
+                        Boolean(settings.terminalAiHintEnabled ?? true) &&
+                        !isRunning &&
+                        Boolean(lastMetrics && lastMetrics.exitCode !== 0)
+                      }
+                      providerId={settings.aiProvider || "nvidia"}
+                      baseUrl={settings.aiEndpoint || "https://integrate.api.nvidia.com/v1"}
+                      model={settings.aiModel || "nvidia/nemotron-mini-4b-instruct"}
+                      language={activeLanguage}
+                      errorOutput={lastMetrics?.stderr || outputLog}
+                      sourceCode={activeTab?.content || ""}
+                    />
+                    {dockTab === "terminal" && (
+                      <TerminalPane cwd={workspaceRoot} defaultShell={settings.defaultShell} />
+                    )}
+                    {dockTab === "output" && (
+                      <div
+                        ref={outputRef}
+                        onScroll={(e) => {
+                          const el = e.currentTarget;
+                          stickyBottomRef.current = el.scrollHeight - el.scrollTop - el.clientHeight < 36;
+                        }}
+                        onClick={() => {
+                          if (isRunning) stdinInputRef.current?.focus();
+                        }}
+                        className="h-full overflow-auto p-3 text-[12px] font-mono-tabular text-[#ECEFF4] bg-[#0D0F12] flex flex-col justify-between gap-2 cursor-text"
+                      >
+                        <div className="flex items-start justify-between gap-2 flex-1 min-h-0">
+                          <pre className="whitespace-pre-wrap select-text leading-[1.55] flex-1">
+                            {outputLog || "Press Play (Ctrl+F5) to compile and run with Execution X-Ray telemetry."}
+                          </pre>
+                          {(outputLog || lastMetrics) && !isRunning && (
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                setOutputLog("");
+                                setLastMetrics(null);
+                                setDiagnostics([]);
+                              }}
+                              className="keycap-btn h-[22px] px-2 rounded-lg text-[10.5px] font-ui text-[#8E97A8] hover:text-[#ECEFF4] shrink-0 cursor-pointer"
+                              title="Clear output and dismiss stale error hint"
+                            >
+                              Clear
+                            </button>
+                          )}
+                        </div>
+                        {isRunning && (
+                          <form
+                            onSubmit={(e) => {
+                              e.preventDefault();
+                              sendStdinLine(stdinDraft);
+                            }}
+                            className="flex items-center gap-2 border-t border-[#1E232D] pt-2 shrink-0"
+                          >
+                            <span className="text-[#22C55E] font-semibold select-none">&gt;</span>
+                            <input
+                              ref={stdinInputRef}
+                              autoFocus
+                              value={stdinDraft}
+                              onChange={(e) => setStdinDraft(e.target.value)}
+                              placeholder="Type stdin and press Enter…"
+                              className="flex-1 bg-transparent text-[12px] font-mono-tabular text-[#ECEFF4] placeholder-[#545D6E] focus:outline-none"
+                            />
+                            <button
+                              type="button"
+                              onClick={() => invoke("close_run_stdin").catch(() => {})}
+                              className="keycap-btn h-[22px] px-2 rounded-lg text-[10px] font-mono-tabular text-[#8E97A8] hover:text-[#ECEFF4] shrink-0 cursor-pointer"
+                              title="Send EOF (Ctrl+Z)"
+                            >
+                              EOF
+                            </button>
+                          </form>
+                        )}
+                      </div>
+                    )}
+                    {dockTab === "problems" && (
+                      <div className="h-full overflow-y-auto bg-[#0D0F12] divide-y divide-[#1A1E26]">
+                        {diagnostics.length === 0 ? (
+                          <div className="p-3 text-[12px] text-[#7A8294]">No compiler errors or warnings.</div>
+                        ) : (
+                          diagnostics.map((d, i) => (
+                            <button
+                              key={i}
+                              onClick={() => setJumpToLine({ line: d.line, seq: Date.now() })}
+                              className="w-full px-3 py-2 text-left hover:bg-[#1C2028] flex flex-col gap-0.5 cursor-pointer"
+                            >
+                              <div className="flex items-center gap-2 text-[11.5px] font-mono-tabular">
+                                <span
+                                  className={d.severity === "warning" ? "text-[#F59E0B]" : "text-[#FF5449]"}
+                                >
+                                  {d.severity.toUpperCase()}
+                                </span>
+                                <span className="text-[#7A8294]">
+                                  Ln {d.line}, Col {d.column}
+                                </span>
+                                <span className="text-[#ECEFF4] truncate">{d.message}</span>
+                              </div>
+                              <div className="text-[11.5px] text-[#6BFF8F]">↳ {d.plainHint}</div>
+                            </button>
+                          ))
+                        )}
+                      </div>
+                    )}
+                    {dockTab === "tests" && (
+                      <TestsDrawer
+                        cases={testCases}
+                        results={testResults}
+                        running={testsRunning}
+                        onSaveCases={(next) => {
+                          setTestCases(next);
+                          if (workspaceRoot) {
+                            invoke("save_test_cases", { workspaceRoot, cases: next }).catch(() => {});
+                          }
+                        }}
+                        onRunAll={handleRunTests}
+                      />
+                    )}
+                    {dockTab === "debug" && (
+                      <div className="h-full p-3 bg-[#0D0F12] text-[12px] font-mono-tabular text-[#7A8294]">
+                        Debug console ready. Start a debug session (F5) to inspect output.
+                      </div>
+                    )}
+                  </div>
+                </div>
+              </>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* Honest 24px Status Bar */}
+      <footer className="h-[24px] shrink-0 bg-[#13161C] border-t border-[#222731] px-3 flex items-center justify-between text-[11px] font-mono-tabular text-[#7A8294]">
+        <div className="flex items-center gap-3">
+          <span className="flex items-center gap-1.5 text-[#ECEFF4]">
+            <span
+              className="w-1.5 h-1.5 rounded-full"
+              style={{ backgroundColor: LANGUAGE_META[activeLanguage].color }}
+            />
+            {LANGUAGE_META[activeLanguage].label}
+          </span>
+          {activeTab && <span>{activeTab.eol}</span>}
+          <span>UTF-8</span>
+          {activeToolchain && (
+            <span className={activeToolchain.available ? "text-[#22C55E]" : "text-[#F59E0B]"}>
+              {activeToolchain.available
+                ? `${activeToolchain.compiler} ${activeToolchain.version || ""}`
+                : "Toolchain missing"}
+            </span>
+          )}
+        </div>
+        <div className="flex items-center gap-3">
+          {diagnostics.length > 0 && (
+            <span className="text-[#FF5449]">{diagnostics.length} problems</span>
+          )}
+          <span>
+            Ln {cursor.line}, Col {cursor.col}
+          </span>
+        </div>
+      </footer>
+
+      {/* Command Palette */}
+      <CommandPalette
+        open={paletteOpen}
+        initialTab={paletteTab}
+        files={allFiles}
+        activeCode={activeTab?.content || ""}
+        commands={commands}
+        onClose={() => setPaletteOpen(false)}
+        onSelectFile={(p) => openFile(p)}
+        onJumpLine={(line) => setJumpToLine({ line, seq: Date.now() })}
+      />
+
+      {/* Proof Card Export Modal */}
+      {proofPreviewUrl && activeTab && (
+        <div
+          className="fixed inset-0 z-50 bg-[#0D0F12]/80 flex items-center justify-center p-6"
+          onClick={() => setProofPreviewUrl(null)}
+        >
+          <div
+            className="max-w-[780px] w-full rounded-[12px] bg-[#1C2028] border border-[#242933] p-4 flex flex-col gap-3"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center justify-between">
+              <div className="flex items-center gap-2 text-[13.5px] font-semibold text-[#ECEFF4]">
+                <Camera size={15} strokeWidth={1.5} className="text-[#22C55E]" />
+                Runnable Proof Card
+              </div>
+              <button
+                onClick={() => setProofPreviewUrl(null)}
+                className="p-1 rounded hover:bg-[#242933] text-[#7A8294] cursor-pointer"
+              >
+                <X size={15} />
+              </button>
+            </div>
+            <img
+              src={proofPreviewUrl}
+              alt="Proof Card preview"
+              className="w-full rounded-[8px] border border-[#222731]"
+            />
+            <div className="flex justify-end gap-2">
+              <button
+                onClick={() => {
+                  const md = buildMarkdownRepro({
+                    fileName: activeTab.name,
+                    language: activeTab.language,
+                    code: activeTab.content,
+                    metrics: lastMetrics,
+                  });
+                  navigator.clipboard.writeText(md).then(() => showToast("Copied Markdown repro"));
+                }}
+                className="keycap-btn h-[30px] px-3 rounded-lg text-[12px] text-[#ECEFF4] flex items-center gap-1.5 cursor-pointer"
+              >
+                <Copy size={12.5} /> Copy .md Repro
+              </button>
+              <button
+                onClick={async () => {
+                  const target = await dialogSave({
+                    defaultPath: `${activeTab.name}-proof.png`,
+                    filters: [{ name: "PNG Image", extensions: ["png"] }],
+                  });
+                  if (target) {
+                    await invoke("save_base64_file", { path: target, base64Data: proofPreviewUrl });
+                    showToast("Saved Proof Card PNG");
+                  }
+                }}
+                className="keycap-emerald h-[30px] px-3.5 rounded-lg text-[12px] font-semibold flex items-center gap-1.5 cursor-pointer"
+              >
+                <FileCode2 size={12.5} /> Save PNG
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Depth-Stacked Toast Deck */}
+      <ToastStack
+        toasts={toasts}
+        onDismiss={(id) => setToasts((prev) => prev.filter((t) => t.id !== id))}
+      />
+    </div>
+  );
+}
