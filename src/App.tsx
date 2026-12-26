@@ -415,11 +415,28 @@ export default function App() {
         filePath: activeTab.path,
         language: activeTab.language,
         workspaceRoot,
+        overwrite: false,
       });
       showToast(`Ejected: ${baseName(msg)}`);
       refreshExplorer(workspaceRoot);
     } catch (e) {
-      showToast(String(e));
+      const errStr = String(e);
+      if (errStr.startsWith("EXISTS:")) {
+        const fname = errStr.slice("EXISTS:".length);
+        const ok = window.confirm(`${fname} already exists. Overwrite it?`);
+        if (ok) {
+          const msg = await invoke<string>("eject_project", {
+            filePath: activeTab.path,
+            language: activeTab.language,
+            workspaceRoot,
+            overwrite: true,
+          });
+          showToast(`Overwrote: ${baseName(msg)}`);
+          refreshExplorer(workspaceRoot);
+        }
+      } else {
+        showToast(errStr, "error");
+      }
     }
   }, [activeTab, workspaceRoot, refreshExplorer, showToast]);
 

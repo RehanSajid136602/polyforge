@@ -146,7 +146,9 @@ pub async fn eject_project(
     file_path: String,
     language: String,
     workspace_root: String,
+    overwrite: Option<bool>,
 ) -> Result<String, String> {
+    let allow_overwrite = overwrite.unwrap_or(false);
     tokio::task::spawn_blocking(move || {
         let root = PathBuf::from(&workspace_root);
         let project_name = root
@@ -157,15 +159,20 @@ pub async fn eject_project(
 
         match language.as_str() {
             "c" | "cpp" => {
+                let out = root.join("CMakeLists.txt");
+                if out.exists() && !allow_overwrite {
+                    return Err("EXISTS:CMakeLists.txt".to_string());
+                }
                 let plan = discover_cpp_graph(&file_path);
                 let rel_sources: Vec<String> = plan
                     .sources
                     .iter()
                     .map(|s| {
-                        Path::new(s)
+                        let rel = Path::new(s)
                             .strip_prefix(&root)
                             .map(|p| p.to_string_lossy().replace('\\', "/"))
-                            .unwrap_or_else(|_| s.replace('\\', "/"))
+                            .unwrap_or_else(|_| s.replace('\\', "/"));
+                        format!("\"{}\"", rel)
                     })
                     .collect();
                 let std_line = if language == "c" {
@@ -187,11 +194,14 @@ pub async fn eject_project(
                     rel_sources.join("\n  "),
                     link_line
                 );
-                let out = root.join("CMakeLists.txt");
                 fs::write(&out, cmake).map_err(|e| e.to_string())?;
                 Ok(out.to_string_lossy().to_string())
             }
             "csharp" => {
+                let out_path = root.join(format!("{}.csproj", project_name));
+                if out_path.exists() && !allow_overwrite {
+                    return Err(format!("EXISTS:{}.csproj", project_name));
+                }
                 // Attempt .NET 10 file-based project conversion first, fallback to clean .csproj
                 let mut cmd = std::process::Command::new("dotnet");
                 cmd.args(["project", "convert", &file_path]).current_dir(&root);
@@ -208,16 +218,27 @@ pub async fn eject_project(
                 let csproj = format!(
                     "<Project Sdk=\"Microsoft.NET.Sdk\">\n  <PropertyGroup>\n    <OutputType>Exe</OutputType>\n    <TargetFramework>net10.0</TargetFramework>\n    <ImplicitUsings>enable</ImplicitUsings>\n    <Nullable>enable</Nullable>\n  </PropertyGroup>\n</Project>\n"
                 );
-                let out_path = root.join(format!("{}.csproj", project_name));
                 fs::write(&out_path, csproj).map_err(|e| e.to_string())?;
                 Ok(out_path.to_string_lossy().to_string())
             }
             "java" => {
-                let pom = format!(
-                    "<project xmlns=\"http://maven.apache.org/POM/4.0.0\">\n  <modelVersion>4.0.0</modelVersion>\n  <groupId>dev.polyforge</groupId>\n  <artifactId>{}</artifactId>\n  <version>1.0.0</version>\n  <properties>\n    <maven.compiler.release>25</maven.compiler.release>\n    <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>\n  </properties>\n</project>\n",
-                    project_name.to_lowercase()
-                );
                 let out_path = root.join("pom.xml");
+                if out_path.exists() && !allow_overwrite {
+                    return Err("EXISTS:pom.xml".to_string());
+                }
+                // Match flat or src/ Java source layout explicitly
+                let src_dir = if root.join("src").join("main").join("java").is_dir() {
+                    "src/main/java"
+                } else if root.join("src").is_dir() {
+                    "src"
+                } else {
+                    "."
+                };
+                let pom = format!(
+                    "<project xmlns=\"http://maven.apache.org/POM/4.0.0\">\n  <modelVersion>4.0.0</modelVersion>\n  <groupId>dev.polyforge</groupId>\n  <artifactId>{}</artifactId>\n  <version>1.0.0</version>\n  <properties>\n    <maven.compiler.release>25</maven.compiler.release>\n    <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>\n  </properties>\n  <build>\n    <sourceDirectory>{}</sourceDirectory>\n  </build>\n</project>\n",
+                    project_name.to_lowercase(),
+                    src_dir
+                );
                 fs::write(&out_path, pom).map_err(|e| e.to_string())?;
                 Ok(out_path.to_string_lossy().to_string())
             }
