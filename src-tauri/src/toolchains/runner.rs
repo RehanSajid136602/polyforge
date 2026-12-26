@@ -18,6 +18,7 @@ pub struct RunnerState {
     is_running: Arc<AtomicBool>,
     active_job: Arc<Mutex<Option<usize>>>,
     live_stdin: Arc<Mutex<Option<fs::File>>>,
+    live_pty_writer: Arc<Mutex<Option<Box<dyn Write + Send>>>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1004,8 +1005,190 @@ fn describe_exit_code(code: i32) -> Option<&'static str> {
     }
 }
 
+/// Strip ANSI/VT100 escape sequences emitted by ConPTY so plain-text Output stays readable.
+fn strip_ansi_escapes(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut chars = input.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\x1b' {
+            match chars.peek() {
+                Some('[') => {
+                    chars.next();
+                    // CSI sequence ends with a byte in 0x40..=0x7E
+                    while let Some(nc) = chars.next() {
+                        if ('@'..='~').contains(&nc) {
+                            break;
+                        }
+                    }
+                }
+                Some(']') => {
+                    chars.next();
+                    // OSC sequence ends with BEL (\x07) or ST (ESC \)
+                    while let Some(nc) = chars.next() {
+                        if nc == '\x07' {
+                            break;
+                        }
+                        if nc == '\x1b' && chars.peek() == Some(&'\\') {
+                            chars.next();
+                            break;
+                        }
+                    }
+                }
+                Some(_) => {
+                    chars.next();
+                }
+                None => {}
+            }
+        } else if c != '\r' {
+            out.push(c);
+        }
+    }
+    out
+}
+
+#[cfg(target_os = "windows")]
+fn run_interactive_with_conpty(
+    exe: &str,
+    args: &[String],
+    cwd: &str,
+    cancel_flag: &Arc<AtomicBool>,
+    live_pty_writer: &Arc<Mutex<Option<Box<dyn Write + Send>>>>,
+    on_event: &Channel<RunStreamEvent>,
+) -> Result<(String, String, i32, u64, u64, bool), String> {
+    use portable_pty::{native_pty_system, CommandBuilder, PtySize};
+
+    let pty_system = native_pty_system();
+    let pair = pty_system
+        .openpty(PtySize {
+            rows: 30,
+            cols: 120,
+            pixel_width: 0,
+            pixel_height: 0,
+        })
+        .map_err(|e| format!("Failed to open ConPTY for interactive run: {}", e))?;
+
+    let mut cmd = CommandBuilder::new(exe);
+    for a in args {
+        cmd.arg(a);
+    }
+    cmd.cwd(cwd);
+
+    let mut child = pair
+        .slave
+        .spawn_command(cmd)
+        .map_err(|e| format!("Failed to launch process in ConPTY: {}", e))?;
+    drop(pair.slave);
+
+    let mut reader = pair
+        .master
+        .try_clone_reader()
+        .map_err(|e| format!("Failed to clone ConPTY reader: {}", e))?;
+    let writer = pair
+        .master
+        .take_writer()
+        .map_err(|e| format!("Failed to take ConPTY writer: {}", e))?;
+
+    if let Ok(mut g) = live_pty_writer.lock() {
+        *g = Some(writer);
+    }
+
+    let start = Instant::now();
+    let out_ch = on_event.clone();
+    let out_thread = std::thread::spawn(move || {
+        let mut buf = [0u8; 4096];
+        let mut decoder = Utf8ChunkDecoder::new();
+        let mut total = String::new();
+        let shared_pending = Arc::new(Mutex::new(String::new()));
+        let done = Arc::new(AtomicBool::new(false));
+        let flusher =
+            spawn_output_flusher(shared_pending.clone(), done.clone(), "stdout", out_ch.clone());
+        let mut truncated = false;
+        loop {
+            match reader.read(&mut buf) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    let decoded = decoder.push(&buf[..n]);
+                    let clean = strip_ansi_escapes(&decoded);
+                    if clean.is_empty() {
+                        continue;
+                    }
+                    if total.len() < 512 * 1024 {
+                        total.push_str(&clean);
+                        if let Ok(mut g) = shared_pending.lock() {
+                            g.push_str(&clean);
+                            if g.len() >= 1024 {
+                                let _ = out_ch.send(RunStreamEvent {
+                                    stream: "stdout".into(),
+                                    text: std::mem::take(&mut *g),
+                                    metrics: None,
+                                    diagnostics: None,
+                                });
+                            }
+                        }
+                    } else if !truncated {
+                        truncated = true;
+                        let _ = out_ch.send(RunStreamEvent {
+                            stream: "system".into(),
+                            text: "\n[Output throttled after 512 KB]\n".into(),
+                            metrics: None,
+                            diagnostics: None,
+                        });
+                    }
+                }
+            }
+        }
+        let tail = strip_ansi_escapes(&decoder.flush());
+        if !tail.is_empty() && total.len() < 512 * 1024 {
+            total.push_str(&tail);
+            if let Ok(mut g) = shared_pending.lock() {
+                g.push_str(&tail);
+            }
+        }
+        done.store(true, Ordering::Relaxed);
+        let _ = flusher.join();
+        total
+    });
+
+    let mut exit_code: i32 = 0;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                exit_code = status.exit_code() as i32;
+                break;
+            }
+            Ok(None) => {
+                if cancel_flag.load(Ordering::Relaxed) {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    exit_code = 1;
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            Err(_) => break,
+        }
+    }
+
+    if let Ok(mut g) = live_pty_writer.lock() {
+        *g = None;
+    }
+    drop(pair.master);
+
+    let run_ms = start.elapsed().as_millis() as u64;
+    let stdout = out_thread.join().unwrap_or_default();
+    Ok((stdout, String::new(), exit_code, run_ms, 0, false))
+}
+
 #[tauri::command]
 pub fn send_run_stdin(state: State<'_, RunnerState>, data: String) -> Result<(), String> {
+    if let Ok(mut pty_guard) = state.live_pty_writer.lock() {
+        if let Some(w) = pty_guard.as_mut() {
+            let normalized = data.replace("\r\n", "\n").replace('\n', "\r\n");
+            w.write_all(normalized.as_bytes()).map_err(|e| e.to_string())?;
+            w.flush().map_err(|e| e.to_string())?;
+            return Ok(());
+        }
+    }
     let mut guard = state.live_stdin.lock().map_err(|e| e.to_string())?;
     let Some(f) = guard.as_mut() else {
         return Err("No active process accepting stdin".to_string());
@@ -1017,6 +1200,13 @@ pub fn send_run_stdin(state: State<'_, RunnerState>, data: String) -> Result<(),
 
 #[tauri::command]
 pub fn close_run_stdin(state: State<'_, RunnerState>) -> Result<(), String> {
+    if let Ok(mut pty_guard) = state.live_pty_writer.lock() {
+        if let Some(w) = pty_guard.as_mut() {
+            // Send Ctrl+Z + Enter (Windows EOF in console/ConPTY)
+            let _ = w.write_all(b"\x1a\r\n");
+            let _ = w.flush();
+        }
+    }
     let mut guard = state.live_stdin.lock().map_err(|e| e.to_string())?;
     *guard = None;
     Ok(())
@@ -1043,6 +1233,7 @@ pub async fn run_code(
     let cancel = state.cancel_flag.clone();
     let is_running = state.is_running.clone();
     let live_stdin = state.live_stdin.clone();
+    let live_pty_writer = state.live_pty_writer.clone();
     let _ = stdin_data;
     let ch = on_event.clone();
 
@@ -1066,15 +1257,38 @@ pub async fn run_code(
                         diagnostics: None,
                     });
                 }
-                match run_interactive_with_job_object(
-                    &run_exe,
-                    &run_args,
-                    &cwd,
-                    None,
-                    &cancel,
-                    &live_stdin,
-                    &ch,
-                ) {
+                let run_result = if cfg!(target_os = "windows") {
+                    run_interactive_with_conpty(
+                        &run_exe,
+                        &run_args,
+                        &cwd,
+                        &cancel,
+                        &live_pty_writer,
+                        &ch,
+                    )
+                    .or_else(|_| {
+                        run_interactive_with_job_object(
+                            &run_exe,
+                            &run_args,
+                            &cwd,
+                            None,
+                            &cancel,
+                            &live_stdin,
+                            &ch,
+                        )
+                    })
+                } else {
+                    run_interactive_with_job_object(
+                        &run_exe,
+                        &run_args,
+                        &cwd,
+                        None,
+                        &cancel,
+                        &live_stdin,
+                        &ch,
+                    )
+                };
+                match run_result {
                     Ok((stdout, stderr, exit_code, run_ms, peak_mem, timed_out)) => {
                         let crash_note = describe_exit_code(exit_code);
                         if let Some(note) = crash_note {
@@ -1267,6 +1481,9 @@ pub fn stop_execution(state: State<'_, RunnerState>) {
     state.cancel_flag.store(true, Ordering::Relaxed);
     if let Ok(mut guard) = state.live_stdin.lock() {
         *guard = None;
+    }
+    if let Ok(mut pty_guard) = state.live_pty_writer.lock() {
+        *pty_guard = None;
     }
     let _ = &state.active_job;
 }
@@ -1483,4 +1700,34 @@ pub async fn run_both_compare(
         outputs_match,
         summary: format!("{}{}", faster, ram),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn utf8_decoder_preserves_split_multibyte_chars() {
+        let sample = "Hello 🌍 سلام";
+        let bytes = sample.as_bytes();
+        let mut dec = Utf8ChunkDecoder::new();
+        let mut out = String::new();
+        // Feed 1 byte at a time to force every multi-byte char to split across boundaries
+        for b in bytes {
+            out.push_str(&dec.push(&[*b]));
+        }
+        out.push_str(&dec.flush());
+        assert_eq!(out, sample);
+    }
+
+    #[test]
+    fn strip_ansi_removes_csi_and_cr() {
+        let raw = "\x1b[?9001h\x1b[32mEnter age: \x1b[0m\r\n";
+        assert_eq!(strip_ansi_escapes(raw), "Enter age: \n");
+    }
+
+    #[test]
+    fn normalize_output_handles_crlf_and_trailing_ws() {
+        assert_eq!(normalize_output("a  \r\nb\t\r\n\r\n"), "a\nb");
+    }
 }
