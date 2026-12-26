@@ -1314,26 +1314,58 @@ fn normalize_output(s: &str) -> String {
 
 #[tauri::command]
 pub async fn run_batch_tests(
+    state: State<'_, RunnerState>,
     file_path: String,
     language: String,
     workspace_root: String,
     cases: Vec<TestCase>,
 ) -> Result<Vec<TestCaseResult>, String> {
+    state.cancel_flag.store(false, Ordering::Relaxed);
+    let cancel = state.cancel_flag.clone();
     tokio::task::spawn_blocking(move || {
         let (run_exe, run_args, _compile_ms, _c, _v, _f, _w) =
-            compile_if_needed(&file_path, &language, &workspace_root, None)
+            compile_if_needed(&file_path, &language, &workspace_root, Some(&cancel))
                 .map_err(|e| e.replace("__COMPILE_FAIL__", ""))?;
 
-        let handles: Vec<_> = cases
-            .into_iter()
-            .map(|tc| {
+        // Bound concurrency to at most 4 parallel test runners so large suites don't flood the OS
+        let max_workers = 4usize.min(cases.len().max(1));
+        let queue = Arc::new(Mutex::new(
+            cases
+                .into_iter()
+                .enumerate()
+                .collect::<std::collections::VecDeque<(usize, TestCase)>>(),
+        ));
+        let results_slot: Arc<Mutex<Vec<(usize, TestCaseResult)>>> =
+            Arc::new(Mutex::new(Vec::new()));
+
+        let workers: Vec<_> = (0..max_workers)
+            .map(|_| {
+                let q = queue.clone();
+                let out = results_slot.clone();
                 let exe = run_exe.clone();
                 let args = run_args.clone();
                 let cwd = workspace_root.clone();
-                std::thread::spawn(move || {
-                    match run_with_job_object(&exe, &args, &cwd, &tc.stdin, 3_000, None) {
+                let cancel_ref = cancel.clone();
+                std::thread::spawn(move || loop {
+                    if cancel_ref.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    let item = q.lock().ok().and_then(|mut g| g.pop_front());
+                    let Some((idx, tc)) = item else {
+                        break;
+                    };
+                    let res = match run_with_job_object(
+                        &exe,
+                        &args,
+                        &cwd,
+                        &tc.stdin,
+                        3_000,
+                        Some(&cancel_ref),
+                    ) {
                         Ok((stdout, stderr, exit_code, run_ms, peak_mem, timed_out)) => {
-                            let passed = !timed_out
+                            let cancelled = cancel_ref.load(Ordering::Relaxed);
+                            let passed = !cancelled
+                                && !timed_out
                                 && exit_code == 0
                                 && normalize_output(&stdout) == normalize_output(&tc.expected_stdout);
                             TestCaseResult {
@@ -1342,7 +1374,11 @@ pub async fn run_batch_tests(
                                 passed,
                                 actual_stdout: stdout,
                                 expected_stdout: tc.expected_stdout,
-                                stderr,
+                                stderr: if cancelled {
+                                    "Cancelled by user.".into()
+                                } else {
+                                    stderr
+                                },
                                 run_ms,
                                 peak_memory_bytes: peak_mem,
                                 exit_code,
@@ -1361,13 +1397,24 @@ pub async fn run_batch_tests(
                             exit_code: -1,
                             timed_out: false,
                         },
+                    };
+                    if let Ok(mut g) = out.lock() {
+                        g.push((idx, res));
                     }
                 })
             })
             .collect();
 
-        let results: Vec<TestCaseResult> = handles.into_iter().filter_map(|h| h.join().ok()).collect();
-        Ok(results)
+        for w in workers {
+            let _ = w.join();
+        }
+
+        let mut collected = results_slot
+            .lock()
+            .map(|mut g| std::mem::take(&mut *g))
+            .unwrap_or_default();
+        collected.sort_by_key(|(idx, _)| *idx);
+        Ok(collected.into_iter().map(|(_, r)| r).collect())
     })
     .await
     .map_err(|e| e.to_string())?
@@ -1375,6 +1422,7 @@ pub async fn run_batch_tests(
 
 #[tauri::command]
 pub async fn run_both_compare(
+    state: State<'_, RunnerState>,
     left_path: String,
     left_lang: String,
     right_path: String,
@@ -1382,6 +1430,9 @@ pub async fn run_both_compare(
     workspace_root: String,
     stdin_data: Option<String>,
 ) -> Result<RunBothResult, String> {
+    state.cancel_flag.store(false, Ordering::Relaxed);
+    let cancel1 = state.cancel_flag.clone();
+    let cancel2 = state.cancel_flag.clone();
     let stdin = stdin_data.unwrap_or_default();
     let ws1 = workspace_root.clone();
     let ws2 = workspace_root;
@@ -1389,8 +1440,8 @@ pub async fn run_both_compare(
     let s2 = stdin;
 
     let (l_res, r_res) = tokio::join!(
-        tokio::task::spawn_blocking(move || execute_single_sync(&left_path, &left_lang, &ws1, &s1, 15_000, None)),
-        tokio::task::spawn_blocking(move || execute_single_sync(&right_path, &right_lang, &ws2, &s2, 15_000, None)),
+        tokio::task::spawn_blocking(move || execute_single_sync(&left_path, &left_lang, &ws1, &s1, 15_000, Some(&cancel1))),
+        tokio::task::spawn_blocking(move || execute_single_sync(&right_path, &right_lang, &ws2, &s2, 15_000, Some(&cancel2))),
     );
 
     let left = l_res.map_err(|e| e.to_string())?;
