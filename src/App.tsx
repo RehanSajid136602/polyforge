@@ -427,7 +427,7 @@ export default function App() {
       });
       setLastMetrics(metrics);
       setDiagnostics(metrics.diagnostics || []);
-      if (metrics.diagnostics?.length) {
+      if (metrics.diagnostics?.some((d) => d.severity.toLowerCase() !== "warning")) {
         setDockTab("problems");
       }
     } catch (e) {
