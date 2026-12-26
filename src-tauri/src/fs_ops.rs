@@ -22,6 +22,8 @@ pub struct FileContent {
     pub eol: String,
     pub size_bytes: u64,
     pub is_binary: bool,
+    pub has_bom: bool,
+    pub is_read_only: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -227,11 +229,16 @@ pub async fn read_file_content(path: String) -> Result<FileContent, String> {
                 eol: "LF".into(),
                 size_bytes,
                 is_binary: true,
+                has_bom: false,
+                is_read_only: true,
             });
         }
-        // Strip UTF-8 BOM if present
-        let raw = String::from_utf8_lossy(bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(&bytes))
-            .to_string();
+        let has_bom = bytes.starts_with(&[0xEF, 0xBB, 0xBF]);
+        let body = if has_bom { &bytes[3..] } else { &bytes[..] };
+        let (raw, is_read_only) = match std::str::from_utf8(body) {
+            Ok(s) => (s.to_string(), false),
+            Err(_) => (String::from_utf8_lossy(body).to_string(), true),
+        };
         let eol = if raw.contains("\r\n") { "CRLF" } else { "LF" }.to_string();
         let normalized = raw.replace("\r\n", "\n");
         Ok(FileContent {
@@ -240,6 +247,8 @@ pub async fn read_file_content(path: String) -> Result<FileContent, String> {
             eol,
             size_bytes,
             is_binary: false,
+            has_bom,
+            is_read_only,
         })
     })
     .await
@@ -247,19 +256,26 @@ pub async fn read_file_content(path: String) -> Result<FileContent, String> {
 }
 
 #[tauri::command]
-pub async fn write_file_content(path: String, content: String, eol: Option<String>) -> Result<(), String> {
+pub async fn write_file_content(
+    path: String,
+    content: String,
+    eol: Option<String>,
+    has_bom: Option<bool>,
+) -> Result<(), String> {
     tokio::task::spawn_blocking(move || {
         let p = PathBuf::from(&path);
-        if let Some(parent) = p.parent() {
-            fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-        }
         let target_eol = eol.unwrap_or_else(|| "LF".to_string());
         let output = if target_eol.eq_ignore_ascii_case("CRLF") {
             content.replace("\r\n", "\n").replace('\n', "\r\n")
         } else {
             content.replace("\r\n", "\n")
         };
-        fs::write(&p, output.as_bytes()).map_err(|e| format!("Failed to write {}: {}", path, e))
+        let mut bytes = Vec::with_capacity(output.len() + 3);
+        if has_bom.unwrap_or(false) {
+            bytes.extend_from_slice(&[0xEF, 0xBB, 0xBF]);
+        }
+        bytes.extend_from_slice(output.as_bytes());
+        atomic_write(&p, &bytes)
     })
     .await
     .map_err(|e| e.to_string())?

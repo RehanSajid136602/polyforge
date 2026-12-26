@@ -265,16 +265,22 @@ export default function App() {
         else if (focusEditor) setJumpToLine({ line: 1, seq: Date.now() });
         return;
       }
-      const data = await invoke<{ path: string; content: string; eol: string; isBinary?: boolean }>(
-        "read_file_content",
-        { path: filePath }
-      );
+      const data = await invoke<{
+        path: string;
+        content: string;
+        eol: string;
+        isBinary?: boolean;
+        hasBom?: boolean;
+        isReadOnly?: boolean;
+      }>("read_file_content", { path: filePath });
       const tab: OpenTab = {
         path: data.path,
         name: baseName(data.path),
         content: data.content,
         savedContent: data.content,
         eol: data.eol,
+        hasBom: data.hasBom,
+        isReadOnly: data.isReadOnly,
         language: detectLanguageFromPath(data.path),
         isBinary: data.isBinary,
       };
@@ -290,7 +296,7 @@ export default function App() {
 
   const saveTab = useCallback(
     async (tab: OpenTab | null) => {
-      if (!tab || tab.isDiff || tab.isBinary) return;
+      if (!tab || tab.isDiff || tab.isBinary || tab.isReadOnly) return;
       let content = tab.content;
       if (settings.formatOnSave) {
         content = content
@@ -298,9 +304,17 @@ export default function App() {
           .map((l) => l.trimEnd())
           .join("\n");
       }
-      await invoke("write_file_content", { path: tab.path, content, eol: tab.eol });
+      await invoke("write_file_content", {
+        path: tab.path,
+        content,
+        eol: tab.eol,
+        hasBom: Boolean(tab.hasBom),
+      });
+      // Keep any keystrokes typed while the async save was in flight!
       setTabs((prev) =>
-        prev.map((t) => (t.path === tab.path ? { ...t, content, savedContent: content } : t))
+        prev.map((t) =>
+          t.path === tab.path ? { ...t, savedContent: content } : t
+        )
       );
       if (workspaceRoot) refreshGit(workspaceRoot);
     },
