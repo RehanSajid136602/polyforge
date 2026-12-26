@@ -119,6 +119,106 @@ fn build_output_dir(workspace_root: &str, language: &str) -> PathBuf {
     dir
 }
 
+/// Incremental UTF-8 decoder that buffers incomplete trailing byte sequences
+/// across chunk boundaries so multi-byte characters are never split.
+struct Utf8ChunkDecoder {
+    pending: Vec<u8>,
+}
+
+impl Utf8ChunkDecoder {
+    fn new() -> Self {
+        Self { pending: Vec::new() }
+    }
+
+    fn push(&mut self, bytes: &[u8]) -> String {
+        self.pending.extend_from_slice(bytes);
+        let mut out = String::new();
+        loop {
+            match std::str::from_utf8(&self.pending) {
+                Ok(valid) => {
+                    out.push_str(valid);
+                    self.pending.clear();
+                    break;
+                }
+                Err(e) => {
+                    let valid_up_to = e.valid_up_to();
+                    if valid_up_to > 0 {
+                        // Safety: guaranteed valid UTF-8 up to valid_up_to
+                        out.push_str(
+                            std::str::from_utf8(&self.pending[..valid_up_to]).unwrap_or_default(),
+                        );
+                    }
+                    match e.error_len() {
+                        Some(len) => {
+                            // Invalid byte sequence — emit replacement char and skip it
+                            out.push('\u{FFFD}');
+                            self.pending.drain(..valid_up_to + len);
+                        }
+                        None => {
+                            // Incomplete multi-byte char at end — keep for next chunk
+                            self.pending.drain(..valid_up_to);
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    fn flush(&mut self) -> String {
+        if self.pending.is_empty() {
+            return String::new();
+        }
+        let s = String::from_utf8_lossy(&self.pending).into_owned();
+        self.pending.clear();
+        s
+    }
+}
+
+fn spawn_output_flusher(
+    shared: Arc<Mutex<String>>,
+    done: Arc<AtomicBool>,
+    stream: &'static str,
+    ch: Channel<RunStreamEvent>,
+) -> std::thread::JoinHandle<()> {
+    std::thread::spawn(move || {
+        while !done.load(Ordering::Relaxed) {
+            std::thread::sleep(Duration::from_millis(16));
+            let chunk = {
+                if let Ok(mut g) = shared.lock() {
+                    if g.is_empty() {
+                        None
+                    } else {
+                        Some(std::mem::take(&mut *g))
+                    }
+                } else {
+                    None
+                }
+            };
+            if let Some(text) = chunk {
+                let _ = ch.send(RunStreamEvent {
+                    stream: stream.into(),
+                    text,
+                    metrics: None,
+                    diagnostics: None,
+                });
+            }
+        }
+        // Final drain
+        if let Ok(mut g) = shared.lock() {
+            if !g.is_empty() {
+                let _ = ch.send(RunStreamEvent {
+                    stream: stream.into(),
+                    text: std::mem::take(&mut *g),
+                    metrics: None,
+                    diagnostics: None,
+                });
+            }
+        }
+    })
+}
+
 #[cfg(target_os = "windows")]
 fn run_with_job_object(
     exe: &str,
@@ -641,32 +741,39 @@ fn run_interactive_with_job_object(
         let start = Instant::now();
         ResumeThread(pi.hThread);
 
-        // Stream stdout live with runaway-output throttle (max ~1MB captured in memory)
+        // Stream stdout live with timer-based flushing, incremental UTF-8 decoding,
+        // and runaway-output throttle (max ~512KB captured in memory)
         let out_handle = stdout_read as usize;
         let out_ch = on_event.clone();
         let out_thread = std::thread::spawn(move || {
             let mut f = fs::File::from_raw_handle(out_handle as _);
             let mut buf = [0u8; 4096];
+            let mut decoder = Utf8ChunkDecoder::new();
             let mut total = String::new();
-            let mut last_send = Instant::now();
-            let mut pending = String::new();
+            let shared_pending = Arc::new(Mutex::new(String::new()));
+            let done = Arc::new(AtomicBool::new(false));
+            let flusher = spawn_output_flusher(shared_pending.clone(), done.clone(), "stdout", out_ch.clone());
             let mut truncated = false;
             loop {
                 match f.read(&mut buf) {
                     Ok(0) | Err(_) => break,
                     Ok(n) => {
-                        let chunk = String::from_utf8_lossy(&buf[..n]).replace("\r\n", "\n");
+                        let chunk = decoder.push(&buf[..n]).replace("\r\n", "\n");
+                        if chunk.is_empty() {
+                            continue;
+                        }
                         if total.len() < 512 * 1024 {
                             total.push_str(&chunk);
-                            pending.push_str(&chunk);
-                            if last_send.elapsed() >= Duration::from_millis(16) || pending.len() >= 1024 {
-                                let _ = out_ch.send(RunStreamEvent {
-                                    stream: "stdout".into(),
-                                    text: std::mem::take(&mut pending),
-                                    metrics: None,
-                                    diagnostics: None,
-                                });
-                                last_send = Instant::now();
+                            if let Ok(mut g) = shared_pending.lock() {
+                                g.push_str(&chunk);
+                                if g.len() >= 1024 {
+                                    let _ = out_ch.send(RunStreamEvent {
+                                        stream: "stdout".into(),
+                                        text: std::mem::take(&mut *g),
+                                        metrics: None,
+                                        diagnostics: None,
+                                    });
+                                }
                             }
                         } else if !truncated {
                             truncated = true;
@@ -680,14 +787,15 @@ fn run_interactive_with_job_object(
                     }
                 }
             }
-            if !pending.is_empty() {
-                let _ = out_ch.send(RunStreamEvent {
-                    stream: "stdout".into(),
-                    text: pending,
-                    metrics: None,
-                    diagnostics: None,
-                });
+            let tail = decoder.flush().replace("\r\n", "\n");
+            if !tail.is_empty() && total.len() < 512 * 1024 {
+                total.push_str(&tail);
+                if let Ok(mut g) = shared_pending.lock() {
+                    g.push_str(&tail);
+                }
             }
+            done.store(true, Ordering::Relaxed);
+            let _ = flusher.join();
             total
         });
 
@@ -696,24 +804,37 @@ fn run_interactive_with_job_object(
         let err_thread = std::thread::spawn(move || {
             let mut f = fs::File::from_raw_handle(err_handle as _);
             let mut buf = [0u8; 4096];
+            let mut decoder = Utf8ChunkDecoder::new();
             let mut total = String::new();
+            let shared_pending = Arc::new(Mutex::new(String::new()));
+            let done = Arc::new(AtomicBool::new(false));
+            let flusher = spawn_output_flusher(shared_pending.clone(), done.clone(), "stderr", err_ch);
             loop {
                 match f.read(&mut buf) {
                     Ok(0) | Err(_) => break,
                     Ok(n) => {
-                        let chunk = String::from_utf8_lossy(&buf[..n]).replace("\r\n", "\n");
+                        let chunk = decoder.push(&buf[..n]).replace("\r\n", "\n");
+                        if chunk.is_empty() {
+                            continue;
+                        }
                         if total.len() < 256 * 1024 {
                             total.push_str(&chunk);
-                            let _ = err_ch.send(RunStreamEvent {
-                                stream: "stderr".into(),
-                                text: chunk,
-                                metrics: None,
-                                diagnostics: None,
-                            });
+                            if let Ok(mut g) = shared_pending.lock() {
+                                g.push_str(&chunk);
+                            }
                         }
                     }
                 }
             }
+            let tail = decoder.flush().replace("\r\n", "\n");
+            if !tail.is_empty() && total.len() < 256 * 1024 {
+                total.push_str(&tail);
+                if let Ok(mut g) = shared_pending.lock() {
+                    g.push_str(&tail);
+                }
+            }
+            done.store(true, Ordering::Relaxed);
+            let _ = flusher.join();
             total
         });
 
