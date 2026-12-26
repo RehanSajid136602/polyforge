@@ -1395,9 +1395,18 @@ pub async fn run_both_compare(
 
     let left = l_res.map_err(|e| e.to_string())?;
     let right = r_res.map_err(|e| e.to_string())?;
-    let outputs_match = normalize_output(&left.stdout) == normalize_output(&right.stdout);
+    let both_ok =
+        left.exit_code == 0 && right.exit_code == 0 && !left.timed_out && !right.timed_out;
+    let outputs_match = both_ok
+        && normalize_output(&left.stdout) == normalize_output(&right.stdout);
 
-    let faster = if left.run_ms > 0 && right.run_ms > 0 {
+    let faster = if !both_ok {
+        if left.timed_out || right.timed_out {
+            "One or both timed out".into()
+        } else {
+            "One or both failed".into()
+        }
+    } else if left.run_ms > 0 && right.run_ms > 0 {
         if left.run_ms <= right.run_ms {
             format!("{} {:.1}× faster", left.language.to_uppercase(), right.run_ms as f64 / left.run_ms as f64)
         } else {
