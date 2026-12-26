@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Channel, invoke } from "@tauri-apps/api/core";
+import { getCurrentWindow } from "@tauri-apps/api/window";
 import { open as dialogOpen, save as dialogSave } from "@tauri-apps/plugin-dialog";
 import {
   Bug,
@@ -121,6 +122,13 @@ export default function App() {
   // Proof Card Modal & Depth-Stacked Toast Deck
   const [proofPreviewUrl, setProofPreviewUrl] = useState<string | null>(null);
   const [toasts, setToasts] = useState<ToastItem[]>([]);
+  const [pendingClose, setPendingClose] = useState<
+    | { kind: "tab"; path: string; name: string }
+    | { kind: "window"; count: number }
+    | null
+  >(null);
+  const tabsRef = useRef<OpenTab[]>(tabs);
+  tabsRef.current = tabs;
 
   const resizeRef = useRef<{ kind: "sidebar" | "dock"; start: number; orig: number } | null>(null);
 
@@ -507,6 +515,58 @@ export default function App() {
     [isRunning]
   );
 
+  const forceRemoveTab = useCallback((path: string) => {
+    setTabs((prev) => {
+      const idx = prev.findIndex((t) => t.path === path);
+      const rest = prev.filter((t) => t.path !== path);
+      setActiveTabPath((curr) => {
+        if (curr !== path) return curr;
+        if (rest.length === 0) return null;
+        return rest[Math.min(idx, rest.length - 1)].path;
+      });
+      return rest;
+    });
+  }, []);
+
+  const requestCloseTab = useCallback(
+    (path: string) => {
+      const target = tabsRef.current.find((t) => t.path === path);
+      if (target && !target.isDiff && !target.isBinary && !target.isReadOnly && target.content !== target.savedContent) {
+        setPendingClose({ kind: "tab", path: target.path, name: target.name });
+        return;
+      }
+      forceRemoveTab(path);
+    },
+    [forceRemoveTab]
+  );
+
+  // Intercept window close when there are unsaved changes
+  useEffect(() => {
+    let unlisten: (() => void) | undefined;
+    try {
+      const win = getCurrentWindow();
+      win
+        .onCloseRequested((event) => {
+          const dirtyCount = tabsRef.current.filter(
+            (t) => !t.isDiff && !t.isBinary && !t.isReadOnly && t.content !== t.savedContent
+          ).length;
+          if (dirtyCount > 0) {
+            event.preventDefault();
+            setPendingClose({ kind: "window", count: dirtyCount });
+          }
+        })
+        .then((fn) => {
+          unlisten = fn;
+        })
+        .catch(() => {});
+    } catch {
+      // browser preview fallback
+    }
+    return () => {
+      unlisten?.();
+    };
+  }, []);
+
   // Global keyboard shortcuts
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -529,11 +589,7 @@ export default function App() {
         saveTab(activeTab);
       } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "w" && activeTabPath) {
         e.preventDefault();
-        setTabs((prev) => {
-          const rest = prev.filter((t) => t.path !== activeTabPath);
-          setActiveTabPath(rest.length ? rest[rest.length - 1].path : null);
-          return rest;
-        });
+        requestCloseTab(activeTabPath);
       } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "b" && !e.shiftKey) {
         e.preventDefault();
         setSidebarOpen((v) => !v);
@@ -899,11 +955,7 @@ export default function App() {
                     onAuxClick={(e) => {
                       if (e.button === 1) {
                         e.preventDefault();
-                        setTabs((prev) => prev.filter((t) => t.path !== tab.path));
-                        if (activeTabPath === tab.path) {
-                          const rest = tabs.filter((t) => t.path !== tab.path);
-                          setActiveTabPath(rest.length ? rest[rest.length - 1].path : null);
-                        }
+                        requestCloseTab(tab.path);
                       }
                     }}
                     className={`group h-full px-3 flex items-center gap-2 border-r border-[#222731] text-[12px] cursor-pointer shrink-0 transition-colors ${
@@ -924,11 +976,7 @@ export default function App() {
                     <button
                       onClick={(e) => {
                         e.stopPropagation();
-                        setTabs((prev) => prev.filter((t) => t.path !== tab.path));
-                        if (activeTabPath === tab.path) {
-                          const rest = tabs.filter((t) => t.path !== tab.path);
-                          setActiveTabPath(rest.length ? rest[rest.length - 1].path : null);
-                        }
+                        requestCloseTab(tab.path);
                       }}
                       className={`p-0.5 rounded hover:bg-[#242933] text-[#7A8294] hover:text-[#ECEFF4] cursor-pointer ${
                         isDirty ? "hidden group-hover:flex" : "flex"
@@ -1401,6 +1449,86 @@ export default function App() {
                 className="keycap-emerald h-[30px] px-3.5 rounded-lg text-[12px] font-semibold flex items-center gap-1.5 cursor-pointer"
               >
                 <FileCode2 size={12.5} /> Save PNG
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Unsaved Changes Confirmation Dialog (Save / Discard / Cancel) */}
+      {pendingClose && (
+        <div
+          className="fixed inset-0 z-50 bg-[#0D0F12]/75 flex items-center justify-center p-4"
+          onClick={() => setPendingClose(null)}
+        >
+          <div
+            className="w-full max-w-[400px] rounded-xl bg-[#1C2028] border border-[#242933] p-5 flex flex-col gap-4"
+            style={{ boxShadow: "0 14px 36px rgba(0,0,0,0.58)" }}
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div>
+              <h2 className="text-[14px] font-semibold text-[#ECEFF4]">
+                {pendingClose.kind === "window"
+                  ? `Save ${pendingClose.count} unsaved file${pendingClose.count > 1 ? "s" : ""}?`
+                  : `Save changes to ${pendingClose.name}?`}
+              </h2>
+              <p className="text-[12px] text-[#8E97A8] mt-1">
+                Your changes will be lost if you don&apos;t save them.
+              </p>
+            </div>
+            <div className="flex items-center justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setPendingClose(null)}
+                className="keycap-btn h-[30px] px-3 rounded-lg text-[12px] text-[#ECEFF4] cursor-pointer"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  const p = pendingClose;
+                  setPendingClose(null);
+                  if (p.kind === "tab") {
+                    forceRemoveTab(p.path);
+                  } else {
+                    try {
+                      getCurrentWindow().destroy();
+                    } catch {
+                      // noop
+                    }
+                  }
+                }}
+                className="h-[30px] px-3 rounded-lg text-[12px] font-medium bg-[#3B1211] border border-[#FF5449]/45 text-[#FFB4AD] hover:bg-[#4e1817] transition-colors cursor-pointer"
+              >
+                Discard
+              </button>
+              <button
+                type="button"
+                onClick={async () => {
+                  const p = pendingClose;
+                  setPendingClose(null);
+                  if (p.kind === "tab") {
+                    const target = tabsRef.current.find((t) => t.path === p.path) || null;
+                    await saveTab(target);
+                    forceRemoveTab(p.path);
+                  } else {
+                    const dirty = tabsRef.current.filter(
+                      (t) => !t.isDiff && !t.isBinary && !t.isReadOnly && t.content !== t.savedContent
+                    );
+                    for (const t of dirty) {
+                      await saveTab(t);
+                    }
+                    try {
+                      getCurrentWindow().destroy();
+                    } catch {
+                      // noop
+                    }
+                  }
+                }}
+                className="keycap-emerald h-[30px] px-3.5 rounded-lg text-[12px] font-semibold cursor-pointer"
+              >
+                Save
               </button>
             </div>
           </div>
