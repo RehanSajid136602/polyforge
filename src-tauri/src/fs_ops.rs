@@ -143,7 +143,8 @@ fn build_tree(dir: &Path, max_depth: usize, current_depth: usize) -> Vec<FileEnt
         }
         let is_dir = entry.file_type().map(|t| t.is_dir()).unwrap_or(false);
         if is_dir {
-            let children = if current_depth < max_depth && !is_ignored_dir(&name) {
+            // Keep bin, obj, dist, venv visible in Explorer (they remain skipped in full-text search)
+            let children = if current_depth < max_depth {
                 Some(build_tree(&path, max_depth, current_depth + 1))
             } else {
                 Some(Vec::new())
