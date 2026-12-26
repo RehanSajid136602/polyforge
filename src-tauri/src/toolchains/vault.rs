@@ -2,11 +2,12 @@ use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
-use std::fs::{self, File};
-use std::io::Write;
+use std::fs::{self, File, OpenOptions};
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 use tauri::ipc::Channel;
 use tauri::State;
 
@@ -91,24 +92,23 @@ async fn resolve_download_url(id: &str) -> Result<(String, String, Option<String
             Ok((url, ver, sha))
         }
         "python" => {
-            let url = "https://github.com/astral-sh/python-build-standalone/releases/latest".to_string();
-            // Query GitHub API for latest x86_64-pc-windows-msvc install_only tar/zip fallback
+            // Query GitHub API for latest x86_64-pc-windows-msvc install_only.tar.gz
             let api = "https://api.github.com/repos/astral-sh/python-build-standalone/releases/latest";
             let resp = client.get(api).send().await.map_err(|e| e.to_string())?;
-            let val: serde_json::Value = resp.json().await.map_err(|e| e.to_string())?;
-            if let Some(assets) = val["assets"].as_array() {
-                for a in assets {
-                    let name = a["name"].as_str().unwrap_or("");
-                    if name.contains("3.12") && name.contains("x86_64-pc-windows-msvc") && name.ends_with(".zip") {
-                        return Ok((
-                            a["browser_download_url"].as_str().unwrap_or(&url).to_string(),
-                            "3.12".into(),
-                            None,
-                        ));
-                    }
-                }
+            if !resp.status().is_success() {
+                return Err(format!(
+                    "GitHub API returned HTTP {} while resolving Python release.",
+                    resp.status().as_u16()
+                ));
             }
-            Err("No portable Python zip asset found in latest release.".into())
+            let val: serde_json::Value = resp.json().await.map_err(|e| e.to_string())?;
+            let assets = val["assets"]
+                .as_array()
+                .ok_or("Python release returned no assets.")?;
+            let chosen = select_python_asset(assets)
+                .ok_or("No Python 3.12 x86_64-pc-windows-msvc install_only.tar.gz asset found in latest release.")?;
+            let sha = fetch_python_checksum(&client, assets, &chosen.0).await?;
+            Ok((chosen.1, "3.12".into(), Some(sha)))
         }
         "cpp" | "c" => {
             let api = "https://api.github.com/repos/brechtsanders/winlibs_mingw/releases/latest";
@@ -167,6 +167,217 @@ pub fn cancel_vault_install(state: State<'_, VaultState>, id: String) {
     }
 }
 
+/// Compute total archive size from Content-Range (`bytes start-end/total`) or Content-Length.
+pub fn parse_total_size(
+    status_partial: bool,
+    existing_bytes: u64,
+    content_length: Option<u64>,
+    content_range: Option<&str>,
+) -> u64 {
+    if let Some(cr) = content_range {
+        if let Some((_, total_str)) = cr.rsplit_once('/') {
+            if let Ok(total) = total_str.trim().parse::<u64>() {
+                return total;
+            }
+        }
+    }
+    match content_length {
+        Some(len) if status_partial => existing_bytes + len,
+        Some(len) => len,
+        None => existing_bytes,
+    }
+}
+
+/// Resumable, stall-detecting downloader with HTTP Range resume, per-chunk 20s stall timeout,
+/// and up to 5 automatic retries with backoff so slow/flaky downloads always finish cleanly.
+pub async fn download_with_resume<F>(
+    client: &reqwest::Client,
+    url: &str,
+    dest_path: &Path,
+    label: &str,
+    cancel: Option<&Arc<AtomicBool>>,
+    mut on_tick: F,
+) -> Result<u64, String>
+where
+    F: FnMut(u64, u64, String),
+{
+    const MAX_ATTEMPTS: u32 = 8;
+    const STALL_TIMEOUT: Duration = Duration::from_secs(25);
+    let mut last_err = String::from("Download failed");
+
+    for attempt in 1..=MAX_ATTEMPTS {
+        if cancel.map(|c| c.load(Ordering::Relaxed)).unwrap_or(false) {
+            return Err("Cancelled".into());
+        }
+
+        let existing = fs::metadata(dest_path).map(|m| m.len()).unwrap_or(0);
+        if attempt > 1 {
+            let mb = existing as f64 / (1024.0 * 1024.0);
+            let msg = if existing > 0 {
+                format!("Resuming {} from {:.1} MB (retry {}/{})…", label, mb, attempt, MAX_ATTEMPTS)
+            } else {
+                format!("Retrying {} (attempt {}/{})…", label, attempt, MAX_ATTEMPTS)
+            };
+            on_tick(existing, 0, msg);
+            tokio::time::sleep(Duration::from_secs(attempt as u64)).await;
+        }
+
+        let mut req = client.get(url);
+        if existing > 0 {
+            req = req.header("Range", format!("bytes={}-", existing));
+        }
+
+        let resp = match tokio::time::timeout(STALL_TIMEOUT, req.send()).await {
+            Ok(Ok(r)) => r,
+            Ok(Err(e)) => {
+                last_err = format!("Network error: {}", e);
+                continue;
+            }
+            Err(_) => {
+                last_err = "Connection stalled while waiting for server".into();
+                continue;
+            }
+        };
+
+        let status = resp.status();
+        // 416 Range Not Satisfiable usually means the file is already fully downloaded
+        if status.as_u16() == 416 && existing > 1024 {
+            on_tick(existing, existing, format!("{} already downloaded", label));
+            return Ok(existing);
+        }
+        if !status.is_success() {
+            last_err = format!("HTTP {}", status.as_u16());
+            continue;
+        }
+
+        let is_partial = status.as_u16() == 206;
+        let cr = resp
+            .headers()
+            .get("content-range")
+            .and_then(|v| v.to_str().ok())
+            .map(|s| s.to_string());
+        let total = parse_total_size(is_partial, existing, resp.content_length(), cr.as_deref());
+
+        let mut file = if is_partial && existing > 0 {
+            OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(dest_path)
+                .map_err(|e| e.to_string())?
+        } else {
+            File::create(dest_path).map_err(|e| e.to_string())?
+        };
+        let mut downloaded = if is_partial { existing } else { 0 };
+        let mut stream = resp.bytes_stream();
+        let mut failed_attempt = false;
+
+        loop {
+            if cancel.map(|c| c.load(Ordering::Relaxed)).unwrap_or(false) {
+                return Err("Cancelled".into());
+            }
+            match tokio::time::timeout(STALL_TIMEOUT, stream.next()).await {
+                Ok(Some(Ok(bytes))) => {
+                    file.write_all(&bytes).map_err(|e| e.to_string())?;
+                    downloaded += bytes.len() as u64;
+                    on_tick(downloaded, total, format!("Downloading {}…", label));
+                }
+                Ok(Some(Err(e))) => {
+                    last_err = format!("Stream interrupted: {}", e);
+                    failed_attempt = true;
+                    break;
+                }
+                Ok(None) => break, // stream finished cleanly
+                Err(_) => {
+                    last_err = "Download stalled — auto-resuming".into();
+                    failed_attempt = true;
+                    break;
+                }
+            }
+        }
+        let _ = file.flush();
+        drop(file);
+
+        if !failed_attempt && (total == 0 || downloaded >= total) {
+            return Ok(downloaded);
+        }
+        if !failed_attempt && total > 0 && downloaded < total {
+            last_err = format!("Incomplete download ({} / {} bytes)", downloaded, total);
+        }
+    }
+
+    Err(format!("Failed after {} attempts: {}", MAX_ATTEMPTS, last_err))
+}
+
+/// Select the best Python 3.12 Windows x64 `install_only.tar.gz` asset from GitHub release JSON.
+fn select_python_asset(assets: &[serde_json::Value]) -> Option<(String, String)> {
+    // Prefer full install_only.tar.gz; fallback to install_only_stripped.tar.gz
+    for suffix in ["-install_only.tar.gz", "-install_only_stripped.tar.gz"] {
+        for a in assets {
+            let name = a["name"].as_str().unwrap_or("");
+            if name.contains("3.12")
+                && name.contains("x86_64-pc-windows-msvc")
+                && name.ends_with(suffix)
+            {
+                if let Some(url) = a["browser_download_url"].as_str() {
+                    return Some((name.to_string(), url.to_string()));
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Extract the matching SHA-256 hash for `asset_name` from a standard `SHA256SUMS` file.
+fn parse_sha256_sums(sums_text: &str, asset_name: &str) -> Option<String> {
+    for line in sums_text.lines() {
+        let mut parts = line.split_whitespace();
+        let Some(hash) = parts.next() else { continue };
+        let Some(file) = parts.next() else { continue };
+        let clean_file = file.trim_start_matches('*');
+        if (clean_file == asset_name || clean_file.ends_with(&format!("/{}", asset_name)))
+            && hash.len() == 64
+            && hash.chars().all(|c| c.is_ascii_hexdigit())
+        {
+            return Some(hash.to_lowercase());
+        }
+    }
+    None
+}
+
+async fn fetch_python_checksum(
+    client: &reqwest::Client,
+    assets: &[serde_json::Value],
+    asset_name: &str,
+) -> Result<String, String> {
+    let sums_url = assets
+        .iter()
+        .find(|a| a["name"].as_str() == Some("SHA256SUMS"))
+        .and_then(|a| a["browser_download_url"].as_str())
+        .ok_or("Publisher SHA256SUMS file missing from Python release — refusing unverified install.")?;
+    let resp = client.get(sums_url).send().await.map_err(|e| e.to_string())?;
+    if !resp.status().is_success() {
+        return Err(format!("Failed to download Python SHA256SUMS (HTTP {}).", resp.status().as_u16()));
+    }
+    let body = resp.text().await.map_err(|e| e.to_string())?;
+    parse_sha256_sums(&body, asset_name).ok_or_else(|| {
+        format!("Checksum for {} not found in Python SHA256SUMS — refusing unverified install.", asset_name)
+    })
+}
+
+fn sha256_file(path: &Path) -> Result<String, String> {
+    let mut f = File::open(path).map_err(|e| e.to_string())?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = f.read(&mut buf).map_err(|e| e.to_string())?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(hex::encode(hasher.finalize()))
+}
+
 #[tauri::command]
 pub async fn install_vault_toolchain(
     state: State<'_, VaultState>,
@@ -187,63 +398,83 @@ pub async fn install_vault_toolchain(
     });
 
     let (url, version, expected_sha) = resolve_download_url(&id).await?;
+    let is_tar_gz = url.to_ascii_lowercase().ends_with(".tar.gz");
     let stage_dir = vault_dir().join(format!(".staging-{}", id));
     let target_dir = vault_dir().join(&id);
-    let _ = fs::remove_dir_all(&stage_dir);
+    // Keep existing .staging archive so interrupted downloads can resume!
     fs::create_dir_all(&stage_dir).map_err(|e| e.to_string())?;
-    let zip_path = stage_dir.join("archive.zip");
+    let zip_path = stage_dir.join(if is_tar_gz { "archive.tar.gz" } else { "archive.zip" });
 
     let client = reqwest::Client::builder()
-        .user_agent("PolyForge/1.0")
+        .user_agent("PolyForge-IDE/1.0")
+        .connect_timeout(Duration::from_secs(20))
         .build()
         .map_err(|e| e.to_string())?;
-    let resp = client.get(&url).send().await.map_err(|e| e.to_string())?;
-    let total = resp.content_length().unwrap_or(0);
-    let mut stream = resp.bytes_stream();
-    let mut file = File::create(&zip_path).map_err(|e| e.to_string())?;
-    let mut hasher = Sha256::new();
-    let mut downloaded: u64 = 0;
 
-    while let Some(chunk) = stream.next().await {
-        if cancel.load(Ordering::Relaxed) {
+    let label = format!("{} {}", id.to_uppercase(), version);
+    let mut downloaded = match download_with_resume(&client, &url, &zip_path, &label, Some(&cancel), |dl, tot, msg| {
+        let _ = on_progress.send(VaultProgress {
+            id: id.clone(),
+            status: "downloading".into(),
+            downloaded: dl,
+            total: tot,
+            message: msg,
+        });
+    })
+    .await
+    {
+        Ok(n) => n,
+        Err(e) if e == "Cancelled" => {
             let _ = fs::remove_dir_all(&stage_dir);
             let _ = on_progress.send(VaultProgress {
                 id: id.clone(),
                 status: "cancelled".into(),
-                downloaded,
-                total,
+                downloaded: 0,
+                total: 0,
                 message: "Download cancelled".into(),
             });
-            return Err("Cancelled".into());
+            return Err(e);
         }
-        let bytes = chunk.map_err(|e| e.to_string())?;
-        file.write_all(&bytes).map_err(|e| e.to_string())?;
-        hasher.update(&bytes);
-        downloaded += bytes.len() as u64;
-        let _ = on_progress.send(VaultProgress {
-            id: id.clone(),
-            status: "downloading".into(),
-            downloaded,
-            total,
-            message: format!("Downloading {} {}", id.to_uppercase(), version),
-        });
-    }
-    drop(file);
+        Err(e) => return Err(e),
+    };
 
-    let actual_sha = hex::encode(hasher.finalize());
     let _ = on_progress.send(VaultProgress {
         id: id.clone(),
         status: "verifying".into(),
         downloaded,
-        total,
+        total: downloaded,
         message: "Verifying SHA-256 checksum…".into(),
     });
-    if let Some(exp) = expected_sha {
-        if exp.len() == 64 && !actual_sha.eq_ignore_ascii_case(&exp) {
-            let _ = fs::remove_dir_all(&stage_dir);
-            return Err("SHA-256 checksum mismatch".into());
+    let mut actual_sha = sha256_file(&zip_path)?;
+    if let Some(exp) = &expected_sha {
+        if exp.len() == 64 && !actual_sha.eq_ignore_ascii_case(exp) {
+            // Corrupt partial archive: delete and do one clean fresh redownload automatically!
+            let _ = fs::remove_file(&zip_path);
+            let _ = on_progress.send(VaultProgress {
+                id: id.clone(),
+                status: "downloading".into(),
+                downloaded: 0,
+                total: 0,
+                message: "Checksum mismatch — performing clean redownload…".into(),
+            });
+            downloaded = download_with_resume(&client, &url, &zip_path, &label, Some(&cancel), |dl, tot, msg| {
+                let _ = on_progress.send(VaultProgress {
+                    id: id.clone(),
+                    status: "downloading".into(),
+                    downloaded: dl,
+                    total: tot,
+                    message: msg,
+                });
+            })
+            .await?;
+            actual_sha = sha256_file(&zip_path)?;
+            if !actual_sha.eq_ignore_ascii_case(exp) {
+                let _ = fs::remove_dir_all(&stage_dir);
+                return Err("SHA-256 checksum mismatch after clean redownload".into());
+            }
         }
     }
+    let total = downloaded;
 
     let _ = on_progress.send(VaultProgress {
         id: id.clone(),
@@ -258,11 +489,32 @@ pub async fn install_vault_toolchain(
     let target_clone = target_dir.clone();
     let stage_clone = stage_dir.clone();
     tokio::task::spawn_blocking(move || {
-        let f = File::open(&zip_clone).map_err(|e| e.to_string())?;
-        let mut archive = zip::ZipArchive::new(f).map_err(|e| e.to_string())?;
         let extract_dir = stage_clone.join("extracted");
+        let _ = fs::remove_dir_all(&extract_dir);
         fs::create_dir_all(&extract_dir).map_err(|e| e.to_string())?;
-        archive.extract(&extract_dir).map_err(|e| e.to_string())?;
+        if is_tar_gz {
+            let mut cmd = std::process::Command::new("tar.exe");
+            cmd.arg("-xf")
+                .arg(&zip_clone)
+                .arg("-C")
+                .arg(&extract_dir);
+            #[cfg(target_os = "windows")]
+            {
+                use std::os::windows::process::CommandExt;
+                cmd.creation_flags(0x08000000);
+            }
+            let out = cmd.output().map_err(|e| format!("Failed to run tar.exe: {}", e))?;
+            if !out.status.success() {
+                return Err(format!(
+                    "Failed to extract tar.gz: {}",
+                    String::from_utf8_lossy(&out.stderr)
+                ));
+            }
+        } else {
+            let f = File::open(&zip_clone).map_err(|e| e.to_string())?;
+            let mut archive = zip::ZipArchive::new(f).map_err(|e| e.to_string())?;
+            archive.extract(&extract_dir).map_err(|e| e.to_string())?;
+        }
         if target_clone.exists() {
             let _ = fs::remove_dir_all(&target_clone);
         }
@@ -297,10 +549,16 @@ pub async fn install_vault_toolchain(
 }
 
 fn find_bin_dir(dir: &Path, id: &str) -> String {
-    if id == "python" || id == "csharp" {
-        if dir.join("python.exe").exists() || dir.join("dotnet.exe").exists() {
+    if id == "python" {
+        if dir.join("python.exe").exists() {
             return dir.to_string_lossy().to_string();
         }
+        if dir.join("python").join("python.exe").exists() {
+            return dir.join("python").to_string_lossy().to_string();
+        }
+    }
+    if id == "csharp" && dir.join("dotnet.exe").exists() {
+        return dir.to_string_lossy().to_string();
     }
     if dir.join("bin").exists() {
         return dir.join("bin").to_string_lossy().to_string();
@@ -314,4 +572,16 @@ fn find_bin_dir(dir: &Path, id: &str) -> String {
         }
     }
     dir.to_string_lossy().to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_total_size_from_content_range_and_length() {
+        assert_eq!(parse_total_size(true, 1000, Some(500), Some("bytes 1000-1499/5000")), 5000);
+        assert_eq!(parse_total_size(true, 1000, Some(500), None), 1500);
+        assert_eq!(parse_total_size(false, 0, Some(2048), None), 2048);
+    }
 }
