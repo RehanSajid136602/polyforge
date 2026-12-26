@@ -50,6 +50,47 @@ fn repo_root(cwd: &str) -> Option<String> {
     }
 }
 
+/// Parse `git status --porcelain=v1 -z` output (NUL-separated, unquoted UTF-8).
+/// For renames/copies (`R`/`C`), git emits `XY <new>\0<old>\0`, so we consume the old path entry.
+fn parse_porcelain_z(raw: &[u8]) -> Vec<GitFileStatus> {
+    let mut files = Vec::new();
+    let mut parts = raw.split(|&b| b == 0).filter(|s| !s.is_empty());
+    while let Some(entry) = parts.next() {
+        if entry.len() < 4 {
+            continue;
+        }
+        let x = entry[0] as char;
+        let y = entry[1] as char;
+        if entry[2] != b' ' {
+            continue;
+        }
+        let rel = String::from_utf8_lossy(&entry[3..]).to_string();
+        if x == 'R' || x == 'C' || y == 'R' || y == 'C' {
+            // Consume the trailing original-path token emitted by `-z` for renames/copies
+            let _old = parts.next();
+        }
+        if x != ' ' && x != '?' {
+            files.push(GitFileStatus {
+                path: rel.clone(),
+                status: x.to_string(),
+                staged: true,
+            });
+        }
+        if y != ' ' {
+            files.push(GitFileStatus {
+                path: rel,
+                status: if x == '?' {
+                    "U".to_string()
+                } else {
+                    y.to_string()
+                },
+                staged: false,
+            });
+        }
+    }
+    files
+}
+
 #[tauri::command]
 pub async fn git_status(cwd: String) -> Result<GitRepoStatus, String> {
     tokio::task::spawn_blocking(move || {
@@ -68,32 +109,10 @@ pub async fn git_status(cwd: String) -> Result<GitRepoStatus, String> {
             .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
             .filter(|s| !s.is_empty());
 
-        let mut files = Vec::new();
-        if let Ok(st) = run_git(&root, &["status", "--porcelain=v1"]) {
-            let text = String::from_utf8_lossy(&st.stdout);
-            for line in text.lines() {
-                if line.len() < 4 {
-                    continue;
-                }
-                let x = line.chars().nth(0).unwrap_or(' ');
-                let y = line.chars().nth(1).unwrap_or(' ');
-                let rel = line[3..].trim().trim_matches('"').to_string();
-                if x != ' ' && x != '?' {
-                    files.push(GitFileStatus {
-                        path: rel.clone(),
-                        status: x.to_string(),
-                        staged: true,
-                    });
-                }
-                if y != ' ' {
-                    files.push(GitFileStatus {
-                        path: rel,
-                        status: if x == '?' { "U".to_string() } else { y.to_string() },
-                        staged: false,
-                    });
-                }
-            }
-        }
+        let files = match run_git(&root, &["status", "--porcelain=v1", "-z"]) {
+            Ok(st) if st.status.success() => parse_porcelain_z(&st.stdout),
+            _ => Vec::new(),
+        };
         let dirty = !files.is_empty();
         Ok(GitRepoStatus {
             is_repo: true,
@@ -215,4 +234,29 @@ pub async fn git_diff_content(cwd: String, rel_path: String) -> Result<GitDiffPa
     })
     .await
     .map_err(|e| e.to_string())?
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_porcelain_z_handles_rename_and_unicode() {
+        let mut raw = Vec::new();
+        raw.extend_from_slice(b"R  new name.cpp\0old name.cpp\0");
+        raw.extend_from_slice("?? سلام.py\0".as_bytes());
+        raw.extend_from_slice(b"MM src/main.cpp\0");
+        let parsed = parse_porcelain_z(&raw);
+        assert_eq!(parsed.len(), 4);
+        assert_eq!(parsed[0].path, "new name.cpp");
+        assert_eq!(parsed[0].status, "R");
+        assert!(parsed[0].staged);
+        assert_eq!(parsed[1].path, "سلام.py");
+        assert_eq!(parsed[1].status, "U");
+        assert!(!parsed[1].staged);
+        assert_eq!(parsed[2].path, "src/main.cpp");
+        assert!(parsed[2].staged);
+        assert_eq!(parsed[3].path, "src/main.cpp");
+        assert!(!parsed[3].staged);
+    }
 }
