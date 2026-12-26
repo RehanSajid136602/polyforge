@@ -360,6 +360,34 @@ export default function App() {
     [refreshExplorer, openFile, refreshToolchains]
   );
 
+  const activeDiagnostics = useMemo(() => {
+    if (!activeTab) return [];
+    const norm = (p: string) => p.replace(/\\/g, "/").toLowerCase();
+    const tabNorm = norm(activeTab.path);
+    const tabBase = norm(activeTab.name);
+    return diagnostics.filter((d) => {
+      if (!d.file) return true;
+      const df = norm(d.file);
+      return df === tabNorm || tabNorm.endsWith(`/${df}`) || df.endsWith(`/${tabBase}`) || df === tabBase;
+    });
+  }, [diagnostics, activeTab]);
+
+  const handleDiagnosticClick = useCallback(
+    async (d: CompilerDiagnostic) => {
+      if (d.file) {
+        const isAbs = /^[a-zA-Z]:[\\/]/.test(d.file) || d.file.startsWith("/");
+        const target = isAbs
+          ? d.file
+          : workspaceRoot
+          ? `${workspaceRoot.replace(/[\\/]+$/, "")}\\${d.file.replace(/\//g, "\\")}`
+          : d.file;
+        await openFile(target);
+      }
+      setJumpToLine({ line: d.line, seq: Date.now() });
+    },
+    [workspaceRoot, openFile]
+  );
+
   const handleRun = useCallback(async () => {
     if (!activeTab || !isRunnableLanguage(activeTab.language)) {
       showToast("Open a C, C++, C#, Python, or Java file to run.");
@@ -1182,7 +1210,7 @@ export default function App() {
                       lineHeight={settings.lineHeight}
                       tabSize={settings.tabSize}
                       wordWrap={settings.wordWrap}
-                      diagnostics={diagnostics}
+                      diagnostics={activeDiagnostics}
                       inlineHintsEnabled={settings.inlineErrorHints}
                       workspaceSymbols={workspaceSymbols}
                       jumpToLine={jumpToLine}
@@ -1389,7 +1417,7 @@ export default function App() {
                           diagnostics.map((d, i) => (
                             <button
                               key={i}
-                              onClick={() => setJumpToLine({ line: d.line, seq: Date.now() })}
+                              onClick={() => handleDiagnosticClick(d)}
                               className="w-full px-3 py-2 text-left hover:bg-[#1C2028] flex flex-col gap-0.5 cursor-pointer"
                             >
                               <div className="flex items-center gap-2 text-[11.5px] font-mono-tabular">
