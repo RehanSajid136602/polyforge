@@ -157,11 +157,23 @@ export default function App() {
 
   const refreshToolchains = useCallback(
     (ws?: string | null) => {
-      invoke<ToolchainInfo[]>("detect_toolchains", { workspaceRoot: ws ?? workspaceRoot ?? undefined })
+      invoke<ToolchainInfo[]>("detect_toolchains", {
+        workspaceRoot: ws ?? workspaceRoot ?? undefined,
+        customPaths: settings.customPaths || undefined,
+      })
         .then(setToolchains)
         .catch(() => {});
     },
-    [workspaceRoot]
+    [workspaceRoot, settings.customPaths]
+  );
+
+  const getLangStandard = useCallback(
+    (lang: string): string | undefined => {
+      if (lang === "c") return settings.cStandard || "c17";
+      if (lang === "cpp") return settings.cppStandard || "c++23";
+      return undefined;
+    },
+    [settings.cStandard, settings.cppStandard]
   );
 
   const refreshExplorer = useCallback(async (root: string) => {
@@ -381,6 +393,8 @@ export default function App() {
         language: activeTab.language,
         workspaceRoot: workspaceRoot || dirName(activeTab.path),
         stdinData: "",
+        customPath: settings.customPaths?.[activeTab.language] || undefined,
+        standard: getLangStandard(activeTab.language),
         onEvent: ch,
       });
       setLastMetrics(metrics);
@@ -393,7 +407,7 @@ export default function App() {
     } finally {
       setIsRunning(false);
     }
-  }, [activeTab, settings.autoSaveOnRun, saveTab, workspaceRoot, showToast]);
+  }, [activeTab, settings.autoSaveOnRun, settings.customPaths, getLangStandard, saveTab, workspaceRoot, showToast]);
 
   const handleBuild = useCallback(async () => {
     if (!activeTab || !isRunnableLanguage(activeTab.language)) return;
@@ -407,6 +421,8 @@ export default function App() {
         filePath: activeTab.path,
         language: activeTab.language,
         workspaceRoot: workspaceRoot || dirName(activeTab.path),
+        customPath: settings.customPaths?.[activeTab.language] || undefined,
+        standard: getLangStandard(activeTab.language),
       });
       setLastMetrics(metrics);
       setDiagnostics(metrics.diagnostics || []);
@@ -414,7 +430,7 @@ export default function App() {
     } finally {
       setIsRunning(false);
     }
-  }, [activeTab, saveTab, workspaceRoot]);
+  }, [activeTab, saveTab, workspaceRoot, settings.customPaths, getLangStandard]);
 
   const handleStop = useCallback(() => {
     invoke("stop_execution").catch(() => {});
@@ -464,6 +480,8 @@ export default function App() {
         language: activeTab.language,
         workspaceRoot,
         cases: testCases,
+        customPath: settings.customPaths?.[activeTab.language] || undefined,
+        standard: getLangStandard(activeTab.language),
       });
       setTestResults(res);
     } catch (e) {
@@ -471,7 +489,7 @@ export default function App() {
     } finally {
       setTestsRunning(false);
     }
-  }, [activeTab, workspaceRoot, testCases, saveTab, showToast]);
+  }, [activeTab, workspaceRoot, testCases, saveTab, showToast, settings.customPaths, getLangStandard]);
 
   const handleRunBoth = useCallback(async () => {
     if (!activeTab || !rightTab || !workspaceRoot) return;
@@ -484,12 +502,17 @@ export default function App() {
         rightLang: rightTab.language,
         workspaceRoot,
         stdinData: compareStdin,
+        customPaths: settings.customPaths || undefined,
+        standards: {
+          c: settings.cStandard || "c17",
+          cpp: settings.cppStandard || "c++23",
+        },
       });
       setBothResult(res);
     } finally {
       setBothRunning(false);
     }
-  }, [activeTab, rightTab, workspaceRoot, compareStdin]);
+  }, [activeTab, rightTab, workspaceRoot, compareStdin, settings.customPaths, settings.cStandard, settings.cppStandard]);
 
   const handleExportProofCard = useCallback(async () => {
     if (!activeTab) return;

@@ -24,7 +24,7 @@ pub struct AutoGraphPlan {
     pub eject_target: Option<String>, // "CMakeLists.txt" | ".csproj" | "pom.xml"
 }
 
-pub fn discover_cpp_graph(entry_file: &str) -> AutoGraphPlan {
+pub fn discover_cpp_graph_with_std(entry_file: &str, standard: Option<&str>) -> AutoGraphPlan {
     let entry = PathBuf::from(entry_file);
     let ext = entry.extension().and_then(|s| s.to_str()).unwrap_or("cpp").to_lowercase();
     let is_c = ext == "c";
@@ -81,11 +81,13 @@ pub fn discover_cpp_graph(entry_file: &str) -> AutoGraphPlan {
         }
     }
 
-    let mut extra_flags = if is_c {
-        vec!["-std=c17".to_string(), "-O2".to_string(), "-Wall".to_string()]
-    } else {
-        vec!["-std=c++23".to_string(), "-O2".to_string(), "-Wall".to_string()]
+    let default_std = if is_c { "c17" } else { "c++23" };
+    let std_flag = match standard.map(|s| s.trim()).filter(|s| !s.is_empty()) {
+        Some(s) if s.starts_with("-std=") => s.to_string(),
+        Some(s) => format!("-std={}", s),
+        None => format!("-std={}", default_std),
     };
+    let mut extra_flags = vec![std_flag, "-O2".to_string(), "-Wall".to_string()];
     if uses_std_print {
         extra_flags.push("-lstdc++exp".to_string());
     }
@@ -101,9 +103,21 @@ pub fn discover_cpp_graph(entry_file: &str) -> AutoGraphPlan {
     }
 }
 
+pub fn discover_cpp_graph(entry_file: &str) -> AutoGraphPlan {
+    discover_cpp_graph_with_std(entry_file, None)
+}
+
 pub fn build_plan_for_file(file_path: &str, language: &str) -> AutoGraphPlan {
+    build_plan_for_file_with_std(file_path, language, None)
+}
+
+pub fn build_plan_for_file_with_std(
+    file_path: &str,
+    language: &str,
+    standard: Option<&str>,
+) -> AutoGraphPlan {
     match language {
-        "c" | "cpp" => discover_cpp_graph(file_path),
+        "c" | "cpp" => discover_cpp_graph_with_std(file_path, standard),
         "csharp" => AutoGraphPlan {
             language: "csharp".into(),
             entry_file: file_path.into(),

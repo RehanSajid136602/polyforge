@@ -293,15 +293,24 @@ fn lang_compiler(lang: &str) -> &'static str {
 }
 
 #[tauri::command]
-pub async fn detect_toolchains(workspace_root: Option<String>) -> Result<Vec<ToolchainInfo>, String> {
+pub async fn detect_toolchains(
+    workspace_root: Option<String>,
+    custom_paths: Option<std::collections::HashMap<String, String>>,
+) -> Result<Vec<ToolchainInfo>, String> {
     tokio::task::spawn_blocking(move || {
         let ws = workspace_root.as_deref();
+        let cp = |id: &str| {
+            custom_paths
+                .as_ref()
+                .and_then(|m| m.get(id))
+                .map(|s| s.as_str())
+        };
         Ok(vec![
-            resolve_compiler("c", ws, None),
-            resolve_compiler("cpp", ws, None),
-            resolve_compiler("csharp", ws, None),
-            resolve_compiler("python", ws, None),
-            resolve_compiler("java", ws, None),
+            resolve_compiler("c", ws, cp("c")),
+            resolve_compiler("cpp", ws, cp("cpp")),
+            resolve_compiler("csharp", ws, cp("csharp")),
+            resolve_compiler("python", ws, cp("python")),
+            resolve_compiler("java", ws, cp("java")),
         ])
     })
     .await

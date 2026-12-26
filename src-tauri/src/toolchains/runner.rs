@@ -1,5 +1,5 @@
 use crate::diagnostics::{parse_diagnostics, CompilerDiagnostic};
-use crate::toolchains::autograph::build_plan_for_file;
+use crate::toolchains::autograph::build_plan_for_file_with_std;
 use crate::toolchains::detect::resolve_compiler;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -444,8 +444,10 @@ fn compile_for_build(
     language: &str,
     workspace_root: &str,
     cancel_flag: Option<&Arc<AtomicBool>>,
+    custom_path: Option<&str>,
+    standard: Option<&str>,
 ) -> Result<(String, Vec<String>, u64, String, String, String, String), String> {
-    let tc = resolve_compiler(language, Some(workspace_root), None);
+    let tc = resolve_compiler(language, Some(workspace_root), custom_path);
     if !tc.available {
         return Err(format!(
             "{} toolchain is not installed. Open Settings → Languages & Toolchains to install it in 1 click.",
@@ -454,11 +456,11 @@ fn compile_for_build(
     }
     let exe_path = tc.path.clone().unwrap_or_default();
     let version = tc.version.clone().unwrap_or_else(|| "unknown".into());
-    let plan = build_plan_for_file(file_path, language);
+    let plan = build_plan_for_file_with_std(file_path, language, standard);
     let flags_str = plan.extra_flags.join(" ");
 
     match language {
-        "c" | "cpp" => compile_if_needed(file_path, language, workspace_root, cancel_flag),
+        "c" | "cpp" => compile_if_needed(file_path, language, workspace_root, cancel_flag, custom_path, standard),
         "python" => {
             let args = vec!["-m".into(), "py_compile".into(), file_path.into()];
             let (stdout, stderr, exit_code, ms, _mem, timed_out) =
@@ -522,7 +524,7 @@ fn compile_for_build(
             }
             Ok((exe_path, args, ms, tc.compiler, version, flags_str, stderr))
         }
-        _ => compile_if_needed(file_path, language, workspace_root, cancel_flag),
+        _ => compile_if_needed(file_path, language, workspace_root, cancel_flag, custom_path, standard),
     }
 }
 
@@ -531,14 +533,16 @@ fn compile_if_needed(
     language: &str,
     workspace_root: &str,
     cancel_flag: Option<&Arc<AtomicBool>>,
+    custom_path: Option<&str>,
+    standard: Option<&str>,
 ) -> Result<(String, Vec<String>, u64, String, String, String, String), String> {
-    let tc = resolve_compiler(language, Some(workspace_root), None);
+    let tc = resolve_compiler(language, Some(workspace_root), custom_path);
     if !tc.available {
         return Err(format!("{} toolchain is not installed. Open Settings → Languages & Toolchains to install it in 1 click.", tc.label));
     }
     let exe_path = tc.path.clone().unwrap_or_default();
     let version = tc.version.clone().unwrap_or_else(|| "unknown".into());
-    let plan = build_plan_for_file(file_path, language);
+    let plan = build_plan_for_file_with_std(file_path, language, standard);
     let flags_str = plan.extra_flags.join(" ");
 
     match language {
@@ -611,6 +615,8 @@ pub fn execute_single_sync(
     stdin_data: &str,
     timeout_ms: u64,
     cancel_flag: Option<&Arc<AtomicBool>>,
+    custom_path: Option<&str>,
+    standard: Option<&str>,
 ) -> ExecutionMetrics {
     let cwd = if Path::new(workspace_root).exists() {
         workspace_root.to_string()
@@ -621,7 +627,7 @@ pub fn execute_single_sync(
             .unwrap_or_else(|| ".".to_string())
     };
 
-    match compile_if_needed(file_path, language, &cwd, cancel_flag) {
+    match compile_if_needed(file_path, language, &cwd, cancel_flag, custom_path, standard) {
         Ok((run_exe, run_args, compile_ms, compiler, version, flags, compile_warnings)) => {
             match run_with_job_object(&run_exe, &run_args, &cwd, stdin_data, timeout_ms, cancel_flag) {
                 Ok((stdout, stderr, exit_code, run_ms, peak_mem, timed_out)) => {
@@ -1219,6 +1225,8 @@ pub async fn run_code(
     language: String,
     workspace_root: String,
     stdin_data: Option<String>,
+    custom_path: Option<String>,
+    standard: Option<String>,
     on_event: Channel<RunStreamEvent>,
 ) -> Result<ExecutionMetrics, String> {
     // Prevent overlapping duplicate runs on rapid double-click / double F5
@@ -1247,7 +1255,14 @@ pub async fn run_code(
                 .unwrap_or_else(|| ".".to_string())
         };
 
-        let result = match compile_if_needed(&file_path, &language, &cwd, Some(&cancel)) {
+        let result = match compile_if_needed(
+            &file_path,
+            &language,
+            &cwd,
+            Some(&cancel),
+            custom_path.as_deref(),
+            standard.as_deref(),
+        ) {
             Ok((run_exe, run_args, compile_ms, compiler, version, flags, compile_warnings)) => {
                 if !compile_warnings.is_empty() {
                     let _ = ch.send(RunStreamEvent {
@@ -1423,11 +1438,20 @@ pub async fn build_code(
     file_path: String,
     language: String,
     workspace_root: String,
+    custom_path: Option<String>,
+    standard: Option<String>,
 ) -> Result<ExecutionMetrics, String> {
     state.cancel_flag.store(false, Ordering::Relaxed);
     let cancel = state.cancel_flag.clone();
     tokio::task::spawn_blocking(move || {
-        match compile_for_build(&file_path, &language, &workspace_root, Some(&cancel)) {
+        match compile_for_build(
+            &file_path,
+            &language,
+            &workspace_root,
+            Some(&cancel),
+            custom_path.as_deref(),
+            standard.as_deref(),
+        ) {
             Ok((_bin, _args, compile_ms, compiler, version, flags, warnings)) => {
                 let diags = parse_diagnostics(&language, &warnings);
                 Ok(ExecutionMetrics {
@@ -1536,13 +1560,22 @@ pub async fn run_batch_tests(
     language: String,
     workspace_root: String,
     cases: Vec<TestCase>,
+    custom_path: Option<String>,
+    standard: Option<String>,
 ) -> Result<Vec<TestCaseResult>, String> {
     state.cancel_flag.store(false, Ordering::Relaxed);
     let cancel = state.cancel_flag.clone();
     tokio::task::spawn_blocking(move || {
         let (run_exe, run_args, _compile_ms, _c, _v, _f, _w) =
-            compile_if_needed(&file_path, &language, &workspace_root, Some(&cancel))
-                .map_err(|e| e.replace("__COMPILE_FAIL__", ""))?;
+            compile_if_needed(
+                &file_path,
+                &language,
+                &workspace_root,
+                Some(&cancel),
+                custom_path.as_deref(),
+                standard.as_deref(),
+            )
+            .map_err(|e| e.replace("__COMPILE_FAIL__", ""))?;
 
         // Bound concurrency to at most 4 parallel test runners so large suites don't flood the OS
         let max_workers = 4usize.min(cases.len().max(1));
@@ -1646,6 +1679,8 @@ pub async fn run_both_compare(
     right_lang: String,
     workspace_root: String,
     stdin_data: Option<String>,
+    custom_paths: Option<HashMap<String, String>>,
+    standards: Option<HashMap<String, String>>,
 ) -> Result<RunBothResult, String> {
     state.cancel_flag.store(false, Ordering::Relaxed);
     let cancel1 = state.cancel_flag.clone();
@@ -1655,10 +1690,32 @@ pub async fn run_both_compare(
     let ws2 = workspace_root;
     let s1 = stdin.clone();
     let s2 = stdin;
+    let l_cp = custom_paths.as_ref().and_then(|m| m.get(&left_lang)).cloned();
+    let r_cp = custom_paths.as_ref().and_then(|m| m.get(&right_lang)).cloned();
+    let l_std = standards.as_ref().and_then(|m| m.get(&left_lang)).cloned();
+    let r_std = standards.as_ref().and_then(|m| m.get(&right_lang)).cloned();
 
     let (l_res, r_res) = tokio::join!(
-        tokio::task::spawn_blocking(move || execute_single_sync(&left_path, &left_lang, &ws1, &s1, 15_000, Some(&cancel1))),
-        tokio::task::spawn_blocking(move || execute_single_sync(&right_path, &right_lang, &ws2, &s2, 15_000, Some(&cancel2))),
+        tokio::task::spawn_blocking(move || execute_single_sync(
+            &left_path,
+            &left_lang,
+            &ws1,
+            &s1,
+            15_000,
+            Some(&cancel1),
+            l_cp.as_deref(),
+            l_std.as_deref(),
+        )),
+        tokio::task::spawn_blocking(move || execute_single_sync(
+            &right_path,
+            &right_lang,
+            &ws2,
+            &s2,
+            15_000,
+            Some(&cancel2),
+            r_cp.as_deref(),
+            r_std.as_deref(),
+        )),
     );
 
     let left = l_res.map_err(|e| e.to_string())?;
