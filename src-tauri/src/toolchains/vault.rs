@@ -113,20 +113,40 @@ async fn resolve_download_url(id: &str) -> Result<(String, String, Option<String
         "cpp" | "c" => {
             let api = "https://api.github.com/repos/brechtsanders/winlibs_mingw/releases/latest";
             let resp = client.get(api).send().await.map_err(|e| e.to_string())?;
+            if !resp.status().is_success() {
+                return Err(format!(
+                    "GitHub API returned HTTP {} while resolving WinLibs GCC release.",
+                    resp.status().as_u16()
+                ));
+            }
             let val: serde_json::Value = resp.json().await.map_err(|e| e.to_string())?;
-            if let Some(assets) = val["assets"].as_array() {
-                for a in assets {
-                    let name = a["name"].as_str().unwrap_or("");
-                    if name.contains("x86_64-posix-seh-gcc") && name.contains("ucrt") && name.ends_with(".zip") {
-                        return Ok((
-                            a["browser_download_url"].as_str().unwrap_or("").to_string(),
-                            val["tag_name"].as_str().unwrap_or("mingw").to_string(),
-                            None,
-                        ));
-                    }
+            let assets = val["assets"]
+                .as_array()
+                .ok_or("WinLibs release returned no assets.")?;
+            let mut chosen: Option<(String, String, Option<String>)> = None;
+            for a in assets {
+                let name = a["name"].as_str().unwrap_or("");
+                if name.contains("x86_64-posix-seh-gcc")
+                    && name.contains("ucrt")
+                    && name.ends_with(".zip")
+                {
+                    let url = a["browser_download_url"].as_str().unwrap_or("").to_string();
+                    let digest = a["digest"]
+                        .as_str()
+                        .and_then(|d| d.strip_prefix("sha256:"))
+                        .map(|h| h.to_lowercase());
+                    chosen = Some((name.to_string(), url, digest));
+                    break;
                 }
             }
-            Err("No WinLibs MinGW UCRT zip asset found.".into())
+            let (asset_name, url, asset_digest) =
+                chosen.ok_or("No WinLibs MinGW UCRT zip asset found.")?;
+            let sha = match asset_digest {
+                Some(h) if h.len() == 64 => h,
+                _ => fetch_winlibs_checksum(&client, assets, &asset_name).await?,
+            };
+            let ver = val["tag_name"].as_str().unwrap_or("mingw").to_string();
+            Ok((url, ver, Some(sha)))
         }
         "csharp" => {
             let api = "https://dotnetcli.blob.core.windows.net/dotnet/release-metadata/10.0/releases.json";
@@ -362,6 +382,44 @@ async fn fetch_python_checksum(
     parse_sha256_sums(&body, asset_name).ok_or_else(|| {
         format!("Checksum for {} not found in Python SHA256SUMS — refusing unverified install.", asset_name)
     })
+}
+
+async fn fetch_winlibs_checksum(
+    client: &reqwest::Client,
+    assets: &[serde_json::Value],
+    asset_name: &str,
+) -> Result<String, String> {
+    let sidecar_name = format!("{}.sha256", asset_name);
+    let sidecar_url = assets
+        .iter()
+        .find(|a| a["name"].as_str() == Some(sidecar_name.as_str()))
+        .and_then(|a| a["browser_download_url"].as_str())
+        .ok_or_else(|| {
+            format!(
+                "Publisher checksum ({}) missing from WinLibs release — refusing unverified install.",
+                sidecar_name
+            )
+        })?;
+    let resp = client.get(sidecar_url).send().await.map_err(|e| e.to_string())?;
+    if !resp.status().is_success() {
+        return Err(format!(
+            "Failed to download WinLibs checksum (HTTP {}).",
+            resp.status().as_u16()
+        ));
+    }
+    let body = resp.text().await.map_err(|e| e.to_string())?;
+    parse_sidecar_sha256(&body).ok_or_else(|| {
+        format!("Invalid checksum format in {} — refusing unverified install.", sidecar_name)
+    })
+}
+
+fn parse_sidecar_sha256(text: &str) -> Option<String> {
+    let tok = text.split_whitespace().next()?;
+    if tok.len() == 64 && tok.chars().all(|c| c.is_ascii_hexdigit()) {
+        Some(tok.to_lowercase())
+    } else {
+        None
+    }
 }
 
 fn sha512_file(path: &Path) -> Result<String, String> {
@@ -619,5 +677,48 @@ mod tests {
         assert_eq!(parse_total_size(true, 1000, Some(500), Some("bytes 1000-1499/5000")), 5000);
         assert_eq!(parse_total_size(true, 1000, Some(500), None), 1500);
         assert_eq!(parse_total_size(false, 0, Some(2048), None), 2048);
+    }
+
+    #[test]
+    fn selects_python_install_only_tar_gz() {
+        let assets = vec![
+            serde_json::json!({
+                "name": "cpython-3.12.9+20250212-x86_64-pc-windows-msvc-debug-full.tar.gz",
+                "browser_download_url": "https://example.com/debug.tar.gz"
+            }),
+            serde_json::json!({
+                "name": "cpython-3.12.9+20250212-x86_64-pc-windows-msvc-install_only.tar.gz",
+                "browser_download_url": "https://example.com/install_only.tar.gz"
+            }),
+        ];
+        let (name, url) = select_python_asset(&assets).expect("should match install_only.tar.gz");
+        assert!(name.ends_with("-install_only.tar.gz"));
+        assert_eq!(url, "https://example.com/install_only.tar.gz");
+    }
+
+    #[test]
+    fn parses_sha256_sums_and_sidecar() {
+        let hash = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let sums = format!("{} *cpython-3.12.9-install_only.tar.gz\n", hash);
+        assert_eq!(
+            parse_sha256_sums(&sums, "cpython-3.12.9-install_only.tar.gz").as_deref(),
+            Some(hash)
+        );
+        assert_eq!(parse_sidecar_sha256(&format!("{}  winlibs.zip\n", hash)).as_deref(), Some(hash));
+        assert!(parse_sidecar_sha256("not-a-hash").is_none());
+    }
+
+    #[test]
+    fn verify_archive_checksum_checks_sha256_and_sha512() {
+        let tmp = std::env::temp_dir().join("polyforge_checksum_test.bin");
+        fs::write(&tmp, b"hello polyforge").unwrap();
+        let sha256_ok = sha256_file(&tmp).unwrap();
+        let sha512_ok = sha512_file(&tmp).unwrap();
+        assert!(verify_archive_checksum(&tmp, &sha256_ok).unwrap().1);
+        assert!(verify_archive_checksum(&tmp, &sha512_ok).unwrap().1);
+        let wrong_512 = "0".repeat(128);
+        assert!(!verify_archive_checksum(&tmp, &wrong_512).unwrap().1);
+        assert!(verify_archive_checksum(&tmp, "abcd").is_err());
+        let _ = fs::remove_file(&tmp);
     }
 }
