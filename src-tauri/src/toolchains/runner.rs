@@ -615,7 +615,7 @@ fn run_interactive_with_job_object(
     exe: &str,
     args: &[String],
     cwd: &str,
-    timeout_ms: u64,
+    timeout_ms: Option<u64>,
     cancel_flag: &Arc<AtomicBool>,
     live_stdin: &Arc<Mutex<Option<fs::File>>>,
     on_event: &Channel<RunStreamEvent>,
@@ -839,7 +839,7 @@ fn run_interactive_with_job_object(
         });
 
         let mut timed_out = false;
-        let deadline = start + Duration::from_millis(timeout_ms);
+        let deadline = timeout_ms.map(|ms| start + Duration::from_millis(ms));
         loop {
             let wait_res = WaitForSingleObject(pi.hProcess, 25);
             if wait_res == WAIT_OBJECT_0 {
@@ -847,7 +847,8 @@ fn run_interactive_with_job_object(
             }
             if wait_res == WAIT_TIMEOUT {
                 let cancelled = cancel_flag.load(Ordering::Relaxed);
-                if cancelled || Instant::now() >= deadline {
+                let hit_deadline = deadline.map(|d| Instant::now() >= d).unwrap_or(false);
+                if cancelled || hit_deadline {
                     timed_out = !cancelled;
                     if !job.is_null() && job != INVALID_HANDLE_VALUE {
                         TerminateJobObject(job, 1);
@@ -972,7 +973,7 @@ pub async fn run_code(
                     &run_exe,
                     &run_args,
                     &cwd,
-                    60_000,
+                    None,
                     &cancel,
                     &live_stdin,
                     &ch,
