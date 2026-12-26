@@ -58,6 +58,17 @@ fn find_in_path(exe: &str) -> Option<String> {
     Some(first.to_string())
 }
 
+fn find_in_vault_manifest(id: &str, exe_name: &str) -> Option<String> {
+    let manifest = crate::toolchains::vault::load_manifest();
+    let entry = manifest.installed.get(id)?;
+    let p = Path::new(&entry.bin_dir).join(exe_name);
+    if p.exists() {
+        Some(p.to_string_lossy().to_string())
+    } else {
+        None
+    }
+}
+
 fn find_in_vault(relative_candidates: &[&str]) -> Option<String> {
     let vault_root = crate::toolchains::vault::vault_dir();
     if !vault_root.exists() {
@@ -115,7 +126,9 @@ pub fn resolve_compiler(lang: &str, workspace_root: Option<&str>, custom_path: O
         "c" => detect_c_or_cpp("c", "gcc.exe", "GCC"),
         "cpp" => detect_c_or_cpp("cpp", "g++.exe", "G++"),
         "csharp" => {
-            if let Some(vp) = find_in_vault(&["dotnet/dotnet.exe", "dotnet.exe"]) {
+            if let Some(vp) = find_in_vault_manifest("csharp", "dotnet.exe")
+                .or_else(|| find_in_vault(&["dotnet/dotnet.exe", "dotnet.exe"]))
+            {
                 let ver = run_version_cmd(&vp, &["--version"]).map(|v| extract_semver(&v));
                 return ToolchainInfo {
                     id: "csharp".into(), label: "C#".into(), compiler: ".NET".into(),
@@ -149,7 +162,9 @@ pub fn resolve_compiler(lang: &str, workspace_root: Option<&str>, custom_path: O
                     version: ver, path: Some(p), available: true, source: "venv".into(),
                 };
             }
-            if let Some(vp) = find_in_vault(&["python/python.exe", "python/install/python.exe", "python.exe"]) {
+            if let Some(vp) = find_in_vault_manifest("python", "python.exe")
+                .or_else(|| find_in_vault(&["python/python.exe", "python/python/python.exe", "python/install/python.exe", "python.exe"]))
+            {
                 let ver = run_version_cmd(&vp, &["--version"]).map(|v| extract_semver(&v));
                 return ToolchainInfo {
                     id: "python".into(), label: "Python".into(), compiler: "Python".into(),
@@ -170,7 +185,9 @@ pub fn resolve_compiler(lang: &str, workspace_root: Option<&str>, custom_path: O
             }
         }
         "java" => {
-            if let Some(vp) = find_in_vault(&["java/bin/java.exe", "bin/java.exe"]) {
+            if let Some(vp) = find_in_vault_manifest("java", "java.exe")
+                .or_else(|| find_in_vault(&["java/bin/java.exe", "bin/java.exe"]))
+            {
                 let ver = run_version_cmd(&vp, &["-version"]).map(|v| extract_semver(&v));
                 return ToolchainInfo {
                     id: "java".into(), label: "Java".into(), compiler: "Temurin JDK".into(),
@@ -203,7 +220,10 @@ fn detect_c_or_cpp(id: &str, exe: &str, compiler_name: &str) -> ToolchainInfo {
     } else {
         ["mingw64/bin/g++.exe", "cpp/mingw64/bin/g++.exe", "bin/g++.exe"]
     };
-    if let Some(vp) = find_in_vault(&vault_rel) {
+    if let Some(vp) = find_in_vault_manifest("cpp", exe)
+        .or_else(|| find_in_vault_manifest("c", exe))
+        .or_else(|| find_in_vault(&vault_rel))
+    {
         let ver = run_version_cmd(&vp, &["--version"]).map(|v| extract_semver(&v));
         return ToolchainInfo {
             id: id.into(),
