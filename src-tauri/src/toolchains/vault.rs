@@ -1,6 +1,6 @@
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
+use sha2::{Digest, Sha256, Sha512};
 use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
@@ -364,6 +364,38 @@ async fn fetch_python_checksum(
     })
 }
 
+fn sha512_file(path: &Path) -> Result<String, String> {
+    let mut f = File::open(path).map_err(|e| e.to_string())?;
+    let mut hasher = Sha512::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = f.read(&mut buf).map_err(|e| e.to_string())?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(hex::encode(hasher.finalize()))
+}
+
+/// Verify an archive against an expected SHA-256 (64 hex chars) or SHA-512 (128 hex chars) digest.
+/// Returns the computed SHA-256 digest (for manifest storage) on success.
+fn verify_archive_checksum(path: &Path, expected_hex: &str) -> Result<(String, bool), String> {
+    let exp = expected_hex.trim();
+    let actual_sha256 = sha256_file(path)?;
+    match exp.len() {
+        64 => Ok((actual_sha256.clone(), actual_sha256.eq_ignore_ascii_case(exp))),
+        128 => {
+            let actual_sha512 = sha512_file(path)?;
+            Ok((actual_sha256, actual_sha512.eq_ignore_ascii_case(exp)))
+        }
+        _ => Err(format!(
+            "Unsupported checksum length ({} hex chars); expected SHA-256 (64) or SHA-512 (128).",
+            exp.len()
+        )),
+    }
+}
+
 fn sha256_file(path: &Path) -> Result<String, String> {
     let mut f = File::open(path).map_err(|e| e.to_string())?;
     let mut hasher = Sha256::new();
@@ -438,40 +470,44 @@ pub async fn install_vault_toolchain(
         Err(e) => return Err(e),
     };
 
+    let exp = expected_sha
+        .as_deref()
+        .ok_or("Publisher checksum is missing — refusing to extract an unverified archive.")?;
+    let algo = if exp.trim().len() == 128 { "SHA-512" } else { "SHA-256" };
     let _ = on_progress.send(VaultProgress {
         id: id.clone(),
         status: "verifying".into(),
         downloaded,
         total: downloaded,
-        message: "Verifying SHA-256 checksum…".into(),
+        message: format!("Verifying {} checksum…", algo),
     });
-    let mut actual_sha = sha256_file(&zip_path)?;
-    if let Some(exp) = &expected_sha {
-        if exp.len() == 64 && !actual_sha.eq_ignore_ascii_case(exp) {
-            // Corrupt partial archive: delete and do one clean fresh redownload automatically!
-            let _ = fs::remove_file(&zip_path);
+    let (mut actual_sha, mut ok) = verify_archive_checksum(&zip_path, exp)?;
+    if !ok {
+        // Corrupt partial archive: delete and do one clean fresh redownload automatically!
+        let _ = fs::remove_file(&zip_path);
+        let _ = on_progress.send(VaultProgress {
+            id: id.clone(),
+            status: "downloading".into(),
+            downloaded: 0,
+            total: 0,
+            message: format!("{} mismatch — performing clean redownload…", algo),
+        });
+        downloaded = download_with_resume(&client, &url, &zip_path, &label, Some(&cancel), |dl, tot, msg| {
             let _ = on_progress.send(VaultProgress {
                 id: id.clone(),
                 status: "downloading".into(),
-                downloaded: 0,
-                total: 0,
-                message: "Checksum mismatch — performing clean redownload…".into(),
+                downloaded: dl,
+                total: tot,
+                message: msg,
             });
-            downloaded = download_with_resume(&client, &url, &zip_path, &label, Some(&cancel), |dl, tot, msg| {
-                let _ = on_progress.send(VaultProgress {
-                    id: id.clone(),
-                    status: "downloading".into(),
-                    downloaded: dl,
-                    total: tot,
-                    message: msg,
-                });
-            })
-            .await?;
-            actual_sha = sha256_file(&zip_path)?;
-            if !actual_sha.eq_ignore_ascii_case(exp) {
-                let _ = fs::remove_dir_all(&stage_dir);
-                return Err("SHA-256 checksum mismatch after clean redownload".into());
-            }
+        })
+        .await?;
+        let (re_sha, re_ok) = verify_archive_checksum(&zip_path, exp)?;
+        actual_sha = re_sha;
+        ok = re_ok;
+        if !ok {
+            let _ = fs::remove_dir_all(&stage_dir);
+            return Err(format!("{} checksum mismatch after clean redownload", algo));
         }
     }
     let total = downloaded;
