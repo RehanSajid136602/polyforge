@@ -831,33 +831,61 @@ export default function App() {
                     onCreate={(path, isDir) => invoke<string>("create_entry", { path, isDir })}
                     onRename={async (oldPath, newPath) => {
                       await invoke<string>("rename_entry", { oldPath, newPath });
+                      const oldLower = oldPath.toLowerCase();
+                      const remap = (p: string): string => {
+                        const pl = p.toLowerCase();
+                        if (pl === oldLower) return newPath;
+                        if (pl.startsWith(`${oldLower}\\`) || pl.startsWith(`${oldLower}/`)) {
+                          return `${newPath}${p.slice(oldPath.length)}`;
+                        }
+                        return p;
+                      };
                       setTabs((prev) =>
-                        prev.map((t) =>
-                          t.path === oldPath
+                        prev.map((t) => {
+                          const np = remap(t.path);
+                          return np !== t.path
                             ? {
                                 ...t,
-                                path: newPath,
-                                name: baseName(newPath),
-                                language: detectLanguageFromPath(newPath),
+                                path: np,
+                                name: baseName(np),
+                                language: detectLanguageFromPath(np),
                               }
-                            : t
-                        )
+                            : t;
+                        })
                       );
-                      if (activeTabPath === oldPath) setActiveTabPath(newPath);
+                      setActiveTabPath((curr) => (curr ? remap(curr) : curr));
+                      setRightTabPath((curr) => (curr ? remap(curr) : curr));
                     }}
                     onMove={async (sourcePath, targetDir) => {
                       const moved = await invoke<string>("move_entry", { sourcePath, targetDir });
+                      const oldLower = sourcePath.toLowerCase();
+                      const remap = (p: string): string => {
+                        const pl = p.toLowerCase();
+                        if (pl === oldLower) return moved;
+                        if (pl.startsWith(`${oldLower}\\`) || pl.startsWith(`${oldLower}/`)) {
+                          return `${moved}${p.slice(sourcePath.length)}`;
+                        }
+                        return p;
+                      };
                       setTabs((prev) =>
-                        prev.map((t) =>
-                          t.path === sourcePath ? { ...t, path: moved, name: baseName(moved) } : t
-                        )
+                        prev.map((t) => {
+                          const np = remap(t.path);
+                          return np !== t.path ? { ...t, path: np, name: baseName(np) } : t;
+                        })
                       );
-                      if (activeTabPath === sourcePath) setActiveTabPath(moved);
+                      setActiveTabPath((curr) => (curr ? remap(curr) : curr));
+                      setRightTabPath((curr) => (curr ? remap(curr) : curr));
                     }}
                     onDelete={async (p) => {
                       await invoke("delete_entry", { path: p });
-                      setTabs((prev) => prev.filter((t) => t.path !== p));
-                      if (activeTabPath === p) setActiveTabPath(null);
+                      const pLower = p.toLowerCase();
+                      const isUnder = (tp: string) => {
+                        const tl = tp.toLowerCase();
+                        return tl === pLower || tl.startsWith(`${pLower}\\`) || tl.startsWith(`${pLower}/`);
+                      };
+                      setTabs((prev) => prev.filter((t) => !isUnder(t.path)));
+                      setActiveTabPath((curr) => (curr && isUnder(curr) ? null : curr));
+                      setRightTabPath((curr) => (curr && isUnder(curr) ? null : curr));
                     }}
                     onReveal={(p) => invoke("reveal_in_explorer", { path: p })}
                     onOpenFolder={handleOpenFolder}
