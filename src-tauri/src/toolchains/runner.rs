@@ -349,19 +349,22 @@ fn run_with_job_object(
             AssignProcessToJobObject(job, pi.hProcess);
         }
 
-        // Write initial stdin data if provided (batch/compare mode), otherwise leave open for live interactive input
-        let mut live_stdin_opt: Option<fs::File> = Some(fs::File::from_raw_handle(stdin_write as _));
-        if !stdin_data.is_empty() {
-            if let Some(mut f) = live_stdin_opt.take() {
-                let _ = f.write_all(stdin_data.as_bytes());
-                let _ = f.flush();
-            }
-        }
-        // Keep handle closed in non-streaming mode to signal EOF cleanly
-        drop(live_stdin_opt);
+        let stdin_handle = stdin_write as usize;
+        let stdin_bytes = stdin_data.as_bytes().to_vec();
 
         let start = Instant::now();
         ResumeThread(pi.hThread);
+
+        // Write stdin on a dedicated thread AFTER resuming the child so large
+        // inputs (1 MB+) cannot deadlock on a full Win32 pipe buffer.
+        let in_thread = std::thread::spawn(move || {
+            let mut f = fs::File::from_raw_handle(stdin_handle as _);
+            if !stdin_bytes.is_empty() {
+                let _ = f.write_all(&stdin_bytes);
+                let _ = f.flush();
+            }
+            drop(f);
+        });
 
         // Read stdout & stderr on helper threads to avoid pipe deadlocks
         let out_handle = stdout_read as usize;
@@ -430,6 +433,7 @@ fn run_with_job_object(
 
         let stdout = out_thread.join().unwrap_or_default();
         let stderr = err_thread.join().unwrap_or_default();
+        let _ = in_thread.join();
 
         Ok((stdout, stderr, exit_code as i32, run_ms, peak_mem, timed_out))
     }
