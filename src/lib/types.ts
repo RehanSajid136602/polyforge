@@ -14,6 +14,8 @@ export interface OpenTab {
   content: string;
   savedContent: string;
   eol: string;
+  hasBom?: boolean;
+  isReadOnly?: boolean;
   language: LanguageId;
   isDiff?: boolean;
   diffOriginal?: string;
@@ -165,6 +167,7 @@ export interface LanguageOptions {
 }
 
 export interface AppSettings {
+  themeMode: "obsidian" | "cartoon-3d";
   fontFamily: string;
   fontSize: number;
   lineHeight: number;
@@ -205,6 +208,7 @@ export const DEFAULT_LANG_OPTIONS: LanguageOptions = {
 };
 
 export const DEFAULT_SETTINGS: AppSettings = {
+  themeMode: "obsidian",
   fontFamily: "JetBrains Mono",
   fontSize: 14,
   lineHeight: 1.65,

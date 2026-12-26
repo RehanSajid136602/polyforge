@@ -30,6 +30,8 @@ import { TestsDrawer } from "./components/TestsDrawer";
 import { DebugControlPill, DebugPane } from "./components/DebugPane";
 import { FloatingHintButton } from "./components/FloatingHintButton";
 import { CustomSelect } from "./components/settings/controls";
+import type { WorkspaceSymbol } from "./editor/intellisense/engine";
+import { applyThemeWithWipe } from "./lib/themeTransition";
 import {
   CheckmarkDraw,
   NumberOdometer,
@@ -84,6 +86,8 @@ export default function App() {
 
   const [recents, setRecents] = useState<RecentWorkspace[]>([]);
   const [toolchains, setToolchains] = useState<ToolchainInfo[]>([]);
+  const [workspaceSymbols, setWorkspaceSymbols] = useState<WorkspaceSymbol[]>([]);
+  const [lspLabel, setLspLabel] = useState<string>("IntelliSense · Local");
   const [settings, setSettings] = useState<AppSettings>(DEFAULT_SETTINGS);
   const [gitStatus, setGitStatus] = useState<GitRepoStatus | null>(null);
 
@@ -120,12 +124,12 @@ export default function App() {
 
   const resizeRef = useRef<{ kind: "sidebar" | "dock"; start: number; orig: number } | null>(null);
 
-  const showToast = useCallback((msg: string) => {
+  const showToast = useCallback((msg: string, variant: "success" | "error" = "success") => {
     const id = Date.now() + Math.floor(Math.random() * 1000);
-    setToasts((prev) => [...prev.slice(-2), { id, message: msg }]);
+    setToasts((prev) => [...prev.slice(-2), { id, message: msg, variant }]);
     setTimeout(() => {
       setToasts((prev) => prev.filter((t) => t.id !== id));
-    }, 2800);
+    }, variant === "error" ? 4200 : 2800);
   }, []);
 
   const activeTab = useMemo(
@@ -172,7 +176,9 @@ export default function App() {
       .then((data) => {
         setRecents(data.recentWorkspaces || []);
         if (data.settings && typeof data.settings === "object") {
-          setSettings({ ...DEFAULT_SETTINGS, ...data.settings });
+          const merged = { ...DEFAULT_SETTINGS, ...data.settings };
+          setSettings(merged);
+          document.documentElement.dataset.theme = merged.themeMode || "obsidian";
         }
       })
       .catch(() => {});
@@ -215,17 +221,40 @@ export default function App() {
       invoke<TestCase[]>("load_test_cases", { workspaceRoot: root })
         .then(setTestCases)
         .catch(() => {});
+      invoke<WorkspaceSymbol[]>("index_workspace_symbols", { root })
+        .then(setWorkspaceSymbols)
+        .catch(() => {});
     },
     [refreshExplorer, refreshGit, refreshToolchains]
   );
 
+  // Lazily probe local offline LSP server for the active language (honest status bar label)
+  useEffect(() => {
+    if (!isRunnableLanguage(activeLanguage)) {
+      setLspLabel("IntelliSense · Local");
+      return;
+    }
+    invoke<{ available: boolean; serverName?: string | null }>("detect_local_lsp", {
+      language: activeLanguage,
+    })
+      .then((res) => {
+        if (res.available && res.serverName) {
+          setLspLabel(`IntelliSense · ${res.serverName}`);
+        } else {
+          setLspLabel("IntelliSense · Local");
+        }
+      })
+      .catch(() => setLspLabel("IntelliSense · Local"));
+  }, [activeLanguage]);
+
   const openFile = useCallback(
-    async (filePath: string, jumpLine?: number) => {
+    async (filePath: string, jumpLine?: number, focusEditor?: boolean) => {
       const existing = tabs.find((t) => t.path === filePath && !t.isDiff);
       if (existing) {
         setActiveTabPath(filePath);
         setMode("workspace");
         if (jumpLine) setJumpToLine({ line: jumpLine, seq: Date.now() });
+        else if (focusEditor) setJumpToLine({ line: 1, seq: Date.now() });
         return;
       }
       const data = await invoke<{ path: string; content: string; eol: string; isBinary?: boolean }>(
@@ -246,6 +275,7 @@ export default function App() {
       if (!rightTabPath) setRightTabPath(data.path);
       setMode("workspace");
       if (jumpLine) setJumpToLine({ line: jumpLine, seq: Date.now() });
+      else if (focusEditor) setJumpToLine({ line: 1, seq: Date.now() });
     },
     [tabs, rightTabPath]
   );
@@ -437,6 +467,9 @@ export default function App() {
     (patch: Partial<AppSettings>) => {
       setSettings((prev) => {
         const next = { ...prev, ...patch };
+        if (patch.themeMode && patch.themeMode !== prev.themeMode) {
+          applyThemeWithWipe(patch.themeMode);
+        }
         // Never persist raw API keys into state.json (OS keyring only)
         const safe = { ...next, aiApiKey: "" };
         invoke("save_app_settings", { settings: safe }).catch(() => {});
@@ -510,6 +543,15 @@ export default function App() {
       } else if ((e.ctrlKey || e.metaKey) && e.key === ",") {
         e.preventDefault();
         setMode("settings");
+      } else if ((e.ctrlKey || e.metaKey) && (e.key === "=" || e.key === "+")) {
+        e.preventDefault();
+        updateSettings({ fontSize: Math.min(28, settings.fontSize + 1) });
+      } else if ((e.ctrlKey || e.metaKey) && e.key === "-") {
+        e.preventDefault();
+        updateSettings({ fontSize: Math.max(10, settings.fontSize - 1) });
+      } else if ((e.ctrlKey || e.metaKey) && e.key === "0") {
+        e.preventDefault();
+        updateSettings({ fontSize: 14 });
       } else if ((e.ctrlKey || e.metaKey) && e.key === "F5") {
         e.preventDefault();
         handleRun();
@@ -525,8 +567,21 @@ export default function App() {
       }
     };
     window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [handleOpenFolder, handleOpenScratch, handleRun, handleBuild, handleStop]);
+    const onWheel = (e: WheelEvent) => {
+      if (!(e.ctrlKey || e.metaKey)) return;
+      e.preventDefault();
+      if (e.deltaY < 0) {
+        updateSettings({ fontSize: Math.min(28, settings.fontSize + 1) });
+      } else if (e.deltaY > 0) {
+        updateSettings({ fontSize: Math.max(10, settings.fontSize - 1) });
+      }
+    };
+    window.addEventListener("wheel", onWheel, { passive: false });
+    return () => {
+      window.removeEventListener("keydown", onKey);
+      window.removeEventListener("wheel", onWheel);
+    };
+  }, [handleOpenFolder, handleOpenScratch, handleRun, handleBuild, handleStop, settings.fontSize, updateSettings]);
 
   const commands: PaletteCommand[] = useMemo(
     () => [
@@ -536,6 +591,14 @@ export default function App() {
       { id: "split", label: "Toggle Side-by-Side (Run Both)", action: () => setSplitOpen((v) => !v) },
       { id: "eject", label: "Eject Project (CMakeLists / .csproj / pom.xml)", action: handleEject },
       { id: "proof", label: "Export Proof Card (PNG / Markdown)", action: handleExportProofCard },
+      {
+        id: "theme-3d",
+        label: "Toggle 3D Cartoon Theme",
+        action: () =>
+          updateSettings({
+            themeMode: settings.themeMode === "cartoon-3d" ? "obsidian" : "cartoon-3d",
+          }),
+      },
       { id: "settings", label: "Open Settings", shortcut: "Ctrl+,", action: () => setMode("settings") },
       { id: "welcome", label: "Go to Welcome Launchpad", action: () => setMode("welcome") },
     ],
@@ -562,7 +625,7 @@ export default function App() {
           : null;
 
   return (
-    <div className="h-screen w-screen flex flex-col bg-[#0D0F12] text-[#ECEFF4] overflow-hidden">
+    <div className="pf-app-shell h-screen w-screen flex flex-col bg-[#0D0F12] text-[#ECEFF4] overflow-hidden">
       {/* 42px Frameless Windows 11 Title Bar */}
       <TitleBar
         workspaceName={workspaceRoot ? baseName(workspaceRoot) : null}
@@ -642,9 +705,9 @@ export default function App() {
           onClose={() => setMode(workspaceRoot ? "workspace" : "welcome")}
         />
       ) : (
-        <div className="flex-1 flex min-h-0 overflow-hidden">
+        <div className="pf-workspace-body flex-1 flex min-h-0 overflow-hidden">
           {/* Slim 44px Left Icon Rail */}
-          <nav className="w-[44px] shrink-0 bg-[#13161C] border-r border-[#222731] flex flex-col items-center justify-between py-2">
+          <nav className="pf-rail w-[44px] shrink-0 bg-[#13161C] border-r border-[#222731] flex flex-col items-center justify-between py-2">
             <div className="flex flex-col items-center gap-1">
               {[
                 { id: "explorer" as RailView, icon: Files, label: "Explorer" },
@@ -699,18 +762,19 @@ export default function App() {
             <>
               <aside
                 style={{ width: sidebarWidth }}
-                className="shrink-0 min-h-0 flex flex-col bg-[#15181E] border-r border-[#222731] overflow-hidden"
+                className="pf-sidebar shrink-0 min-h-0 flex flex-col bg-[#15181E] border-r border-[#222731] overflow-hidden"
               >
                 {railView === "explorer" && (
                   <ExplorerPane
                     root={workspaceRoot}
                     entries={entries}
                     activePath={activeTabPath}
-                    onOpenFile={(p) => openFile(p)}
+                    themeMode={settings.themeMode || "obsidian"}
+                    onOpenFile={(p, focusEditor) => openFile(p, undefined, focusEditor)}
                     onRefresh={() => workspaceRoot && refreshExplorer(workspaceRoot)}
-                    onCreate={(path, isDir) => invoke("create_entry", { path, isDir })}
+                    onCreate={(path, isDir) => invoke<string>("create_entry", { path, isDir })}
                     onRename={async (oldPath, newPath) => {
-                      await invoke("rename_entry", { oldPath, newPath });
+                      await invoke<string>("rename_entry", { oldPath, newPath });
                       setTabs((prev) =>
                         prev.map((t) =>
                           t.path === oldPath
@@ -741,6 +805,7 @@ export default function App() {
                     }}
                     onReveal={(p) => invoke("reveal_in_explorer", { path: p })}
                     onOpenFolder={handleOpenFolder}
+                    onError={(msg) => showToast(msg, "error")}
                   />
                 )}
                 {railView === "search" && (
@@ -843,7 +908,7 @@ export default function App() {
                     }}
                     className={`group h-full px-3 flex items-center gap-2 border-r border-[#222731] text-[12px] cursor-pointer shrink-0 transition-colors ${
                       isActive
-                        ? "bg-[#0E1013] text-[#ECEFF4] border-t-2"
+                        ? "pf-tab-active bg-[#0E1013] text-[#ECEFF4] border-t-2"
                         : "bg-[#15181E] text-[#7A8294] hover:text-[#ECEFF4] border-t-2 border-t-transparent"
                     }`}
                     style={isActive ? { borderTopColor: meta.color } : undefined}
@@ -953,7 +1018,7 @@ export default function App() {
             )}
 
             {/* Editor Canvas */}
-            <div className="flex-1 min-h-0 flex overflow-hidden">
+            <div className="pf-editor-panel flex-1 min-h-0 flex overflow-hidden">
               {!activeTab ? (
                 <div className="flex-1 bg-[#0E1013] flex flex-col items-center justify-center gap-4 text-center px-6">
                   <div className="text-[15px] font-semibold text-[#ECEFF4]">PolyForge</div>
@@ -978,14 +1043,18 @@ export default function App() {
                 <>
                   <div className="flex-1 min-w-0 h-full">
                     <CodeEditor
+                      docKey={activeTab.path}
                       value={activeTab.content}
                       language={activeTab.language}
+                      themeMode={settings.themeMode || "obsidian"}
+                      readOnly={Boolean(activeTab.isReadOnly)}
                       fontSize={settings.fontSize}
                       lineHeight={settings.lineHeight}
                       tabSize={settings.tabSize}
                       wordWrap={settings.wordWrap}
                       diagnostics={diagnostics}
                       inlineHintsEnabled={settings.inlineErrorHints}
+                      workspaceSymbols={workspaceSymbols}
                       jumpToLine={jumpToLine}
                       onChange={(val) =>
                         setTabs((prev) =>
@@ -999,8 +1068,11 @@ export default function App() {
                   {splitOpen && rightTab && !rightTab.isDiff && (
                     <div className="flex-1 min-w-0 h-full border-l border-[#222731]">
                       <CodeEditor
+                        docKey={rightTab.path}
                         value={rightTab.content}
                         language={rightTab.language}
+                        themeMode={settings.themeMode || "obsidian"}
+                        readOnly={Boolean(rightTab.isReadOnly)}
                         fontSize={settings.fontSize}
                         lineHeight={settings.lineHeight}
                         tabSize={settings.tabSize}
@@ -1029,7 +1101,7 @@ export default function App() {
                 />
                 <div
                   style={{ height: dockHeight }}
-                  className="shrink-0 bg-[#13161C] border-t border-[#222731] flex flex-col overflow-hidden"
+                  className="pf-dock-panel shrink-0 bg-[#13161C] border-t border-[#222731] flex flex-col overflow-hidden"
                 >
                   <div className="h-[28px] pl-2.5 pr-3 border-b border-[#222731] flex items-center justify-between gap-2 min-w-0">
                     <div className="flex items-center gap-1 shrink-0">
@@ -1108,7 +1180,11 @@ export default function App() {
                       sourceCode={activeTab?.content || ""}
                     />
                     {dockTab === "terminal" && (
-                      <TerminalPane cwd={workspaceRoot} defaultShell={settings.defaultShell} />
+                      <TerminalPane
+                        cwd={workspaceRoot}
+                        defaultShell={settings.defaultShell}
+                        themeMode={settings.themeMode || "obsidian"}
+                      />
                     )}
                     {dockTab === "output" && (
                       <div
@@ -1227,7 +1303,7 @@ export default function App() {
       )}
 
       {/* Honest 24px Status Bar */}
-      <footer className="h-[24px] shrink-0 bg-[#13161C] border-t border-[#222731] px-3 flex items-center justify-between text-[11px] font-mono-tabular text-[#7A8294]">
+      <footer className="pf-statusbar h-[24px] shrink-0 bg-[#13161C] border-t border-[#222731] px-3 flex items-center justify-between text-[11px] font-mono-tabular text-[#7A8294]">
         <div className="flex items-center gap-3">
           <span className="flex items-center gap-1.5 text-[#ECEFF4]">
             <span
@@ -1245,6 +1321,7 @@ export default function App() {
                 : "Toolchain missing"}
             </span>
           )}
+          <span className="text-[#8E97A8]">{lspLabel}</span>
         </div>
         <div className="flex items-center gap-3">
           {diagnostics.length > 0 && (
