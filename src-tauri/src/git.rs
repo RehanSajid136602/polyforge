@@ -37,11 +37,23 @@ fn run_git(cwd: &str, args: &[&str]) -> Result<std::process::Output, String> {
     cmd.output().map_err(|e| format!("git failed: {}", e))
 }
 
+fn repo_root(cwd: &str) -> Option<String> {
+    let out = run_git(cwd, &["rev-parse", "--show-toplevel"]).ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if s.is_empty() {
+        None
+    } else {
+        Some(s)
+    }
+}
+
 #[tauri::command]
 pub async fn git_status(cwd: String) -> Result<GitRepoStatus, String> {
     tokio::task::spawn_blocking(move || {
-        let check = run_git(&cwd, &["rev-parse", "--is-inside-work-tree"]);
-        let Ok(out) = check else {
+        let Some(root) = repo_root(&cwd) else {
             return Ok(GitRepoStatus {
                 is_repo: false,
                 branch: None,
@@ -49,23 +61,15 @@ pub async fn git_status(cwd: String) -> Result<GitRepoStatus, String> {
                 dirty: false,
             });
         };
-        if !out.status.success() {
-            return Ok(GitRepoStatus {
-                is_repo: false,
-                branch: None,
-                files: Vec::new(),
-                dirty: false,
-            });
-        }
 
-        let branch = run_git(&cwd, &["branch", "--show-current"])
+        let branch = run_git(&root, &["branch", "--show-current"])
             .ok()
             .filter(|o| o.status.success())
             .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
             .filter(|s| !s.is_empty());
 
         let mut files = Vec::new();
-        if let Ok(st) = run_git(&cwd, &["status", "--porcelain=v1"]) {
+        if let Ok(st) = run_git(&root, &["status", "--porcelain=v1"]) {
             let text = String::from_utf8_lossy(&st.stdout);
             for line in text.lines() {
                 if line.len() < 4 {
@@ -105,7 +109,8 @@ pub async fn git_status(cwd: String) -> Result<GitRepoStatus, String> {
 #[tauri::command]
 pub async fn git_stage(cwd: String, path: String) -> Result<(), String> {
     tokio::task::spawn_blocking(move || {
-        let out = run_git(&cwd, &["add", "--", &path])?;
+        let root = repo_root(&cwd).unwrap_or(cwd);
+        let out = run_git(&root, &["add", "--", &path])?;
         if !out.status.success() {
             return Err(String::from_utf8_lossy(&out.stderr).to_string());
         }
@@ -118,7 +123,8 @@ pub async fn git_stage(cwd: String, path: String) -> Result<(), String> {
 #[tauri::command]
 pub async fn git_unstage(cwd: String, path: String) -> Result<(), String> {
     tokio::task::spawn_blocking(move || {
-        let out = run_git(&cwd, &["reset", "HEAD", "--", &path])?;
+        let root = repo_root(&cwd).unwrap_or(cwd);
+        let out = run_git(&root, &["reset", "HEAD", "--", &path])?;
         if !out.status.success() {
             return Err(String::from_utf8_lossy(&out.stderr).to_string());
         }
@@ -131,7 +137,8 @@ pub async fn git_unstage(cwd: String, path: String) -> Result<(), String> {
 #[tauri::command]
 pub async fn git_commit(cwd: String, message: String) -> Result<String, String> {
     tokio::task::spawn_blocking(move || {
-        let out = run_git(&cwd, &["commit", "-m", &message])?;
+        let root = repo_root(&cwd).unwrap_or(cwd);
+        let out = run_git(&root, &["commit", "-m", &message])?;
         if !out.status.success() {
             let err = String::from_utf8_lossy(&out.stderr).to_string();
             let stdout = String::from_utf8_lossy(&out.stdout).to_string();
@@ -188,14 +195,15 @@ pub async fn git_clone(url: String, dest_dir: String) -> Result<String, String> 
 #[tauri::command]
 pub async fn git_diff_content(cwd: String, rel_path: String) -> Result<GitDiffPair, String> {
     tokio::task::spawn_blocking(move || {
+        let root = repo_root(&cwd).unwrap_or(cwd);
         let normalized = rel_path.replace('\\', "/");
         let spec = format!("HEAD:{}", normalized);
-        let original = run_git(&cwd, &["show", &spec])
+        let original = run_git(&root, &["show", &spec])
             .ok()
             .filter(|o| o.status.success())
             .map(|o| String::from_utf8_lossy(&o.stdout).replace("\r\n", "\n"))
             .unwrap_or_default();
-        let full = std::path::Path::new(&cwd).join(&rel_path);
+        let full = std::path::Path::new(&root).join(&rel_path);
         let modified = std::fs::read_to_string(&full)
             .unwrap_or_default()
             .replace("\r\n", "\n");
