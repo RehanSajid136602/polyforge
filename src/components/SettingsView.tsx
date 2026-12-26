@@ -620,17 +620,7 @@ export function SettingsView({
                     onChange={(v) => triggerUpdate({ autoSaveFiles: v, autoSaveOnRun: v })}
                   />
                 </SettingRow>
-                <SettingRow
-                  title="Lazy LSP startup"
-                  description="Start language servers only after opening a file of that language."
-                  highlight={isMatch("lazy") || isMatch("lsp")}
-                >
-                  <ToggleSwitch
-                    label="Lazy LSP startup"
-                    checked={settings.lazyLspStartup ?? true}
-                    onChange={(v) => triggerUpdate({ lazyLspStartup: v })}
-                  />
-                </SettingRow>
+                {/* Lazy LSP startup toggle hidden until Part 2 real LSP integration */}
                 <SettingRow
                   title="Restore last workspace"
                   description="Reopen your previous folder and active tabs on next launch."
@@ -1102,14 +1092,7 @@ export function SettingsView({
                         />
                         <span>Format on Save</span>
                       </label>
-                      <label className="inline-flex items-center gap-2 cursor-pointer">
-                        <ToggleSwitch
-                          label={`${tc.label} Lazy LSP`}
-                          checked={opts.lazyLsp}
-                          onChange={(v) => updateLangOpt(tc.id, "lazyLsp", v)}
-                        />
-                        <span>Lazy LSP</span>
-                      </label>
+                      {/* Per-language Lazy LSP toggle hidden until Part 2 real LSP integration */}
                       {(tc.id === "c" || tc.id === "cpp") && (
                         <label className="inline-flex items-center gap-2 cursor-pointer">
                           <ToggleSwitch
