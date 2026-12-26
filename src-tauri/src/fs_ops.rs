@@ -309,37 +309,87 @@ fn validate_file_name(path: &Path) -> Result<(), String> {
     Ok(())
 }
 
+fn check_case_insensitive_collision(parent: &Path, name: &str, ignore_exact: Option<&Path>) -> Result<(), String> {
+    if !parent.exists() {
+        return Ok(());
+    }
+    let target_lower = name.to_lowercase();
+    if let Ok(entries) = fs::read_dir(parent) {
+        for entry in entries.filter_map(|e| e.ok()) {
+            let entry_path = entry.path();
+            if let Some(ign) = ignore_exact {
+                if entry_path == ign {
+                    continue;
+                }
+            }
+            let existing = entry.file_name().to_string_lossy().to_string();
+            if existing.to_lowercase() == target_lower {
+                return Err(format!(
+                    "A file or folder named \"{}\" already exists in this folder.",
+                    existing
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 #[tauri::command]
-pub async fn create_entry(path: String, is_dir: bool) -> Result<(), String> {
+pub async fn create_entry(path: String, is_dir: bool) -> Result<String, String> {
     tokio::task::spawn_blocking(move || {
         let p = PathBuf::from(&path);
         validate_file_name(&p)?;
+        let name = p
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or(&path)
+            .to_string();
+        if let Some(parent) = p.parent() {
+            check_case_insensitive_collision(parent, &name, None)?;
+        }
         if p.exists() {
-            return Err(format!("Already exists: {}", path));
+            return Err(format!(
+                "A file or folder named \"{}\" already exists in this folder.",
+                name
+            ));
         }
         if is_dir {
-            fs::create_dir_all(&p).map_err(|e| e.to_string())
+            fs::create_dir_all(&p).map_err(|e| format!("Failed to create folder: {}", e))?;
         } else {
             if let Some(parent) = p.parent() {
                 fs::create_dir_all(parent).map_err(|e| e.to_string())?;
             }
-            fs::write(&p, b"").map_err(|e| e.to_string())
+            fs::write(&p, b"").map_err(|e| format!("Failed to create file: {}", e))?;
         }
+        Ok(p.to_string_lossy().to_string())
     })
     .await
     .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
-pub async fn rename_entry(old_path: String, new_path: String) -> Result<(), String> {
+pub async fn rename_entry(old_path: String, new_path: String) -> Result<String, String> {
     tokio::task::spawn_blocking(move || {
         let from = PathBuf::from(&old_path);
         let to = PathBuf::from(&new_path);
         validate_file_name(&to)?;
+        let new_name = to
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or(&new_path)
+            .to_string();
         let case_only = from.to_string_lossy().eq_ignore_ascii_case(&to.to_string_lossy())
             && from != to;
-        if !case_only && to.exists() {
-            return Err(format!("Target already exists: {}", new_path));
+        if !case_only {
+            if let Some(parent) = to.parent() {
+                check_case_insensitive_collision(parent, &new_name, Some(&from))?;
+            }
+            if to.exists() {
+                return Err(format!(
+                    "A file or folder named \"{}\" already exists in this folder.",
+                    new_name
+                ));
+            }
         }
         if let Some(parent) = to.parent() {
             fs::create_dir_all(parent).map_err(|e| e.to_string())?;
@@ -351,10 +401,11 @@ pub async fn rename_entry(old_path: String, new_path: String) -> Result<(), Stri
             fs::rename(&tmp, &to).map_err(|e| {
                 let _ = fs::rename(&tmp, &from);
                 format!("Rename failed: {}", e)
-            })
+            })?;
         } else {
-            fs::rename(&from, &to).map_err(|e| format!("Rename failed: {}", e))
+            fs::rename(&from, &to).map_err(|e| format!("Rename failed: {}", e))?;
         }
+        Ok(to.to_string_lossy().to_string())
     })
     .await
     .map_err(|e| e.to_string())?
@@ -368,15 +419,20 @@ pub async fn move_entry(source_path: String, target_dir: String) -> Result<Strin
         let name = src
             .file_name()
             .ok_or_else(|| "Invalid source path".to_string())?;
+        let name_str = name.to_string_lossy().to_string();
         let dst = dst_dir.join(name);
         if src == dst {
             return Ok(dst.to_string_lossy().to_string());
         }
         if dst.starts_with(&src) && src.is_dir() {
-            return Err("Cannot move a folder into itself".to_string());
+            return Err("Cannot move a folder into itself.".to_string());
         }
+        check_case_insensitive_collision(&dst_dir, &name_str, Some(&src))?;
         if dst.exists() {
-            return Err(format!("Destination already contains '{}'", name.to_string_lossy()));
+            return Err(format!(
+                "A file or folder named \"{}\" already exists in this folder.",
+                name_str
+            ));
         }
         fs::rename(&src, &dst).map_err(|e| format!("Move failed: {}", e))?;
         Ok(dst.to_string_lossy().to_string())
@@ -392,11 +448,7 @@ pub async fn delete_entry(path: String) -> Result<(), String> {
         if !p.exists() {
             return Ok(());
         }
-        if p.is_dir() {
-            fs::remove_dir_all(&p).map_err(|e| format!("Delete folder failed: {}", e))
-        } else {
-            fs::remove_file(&p).map_err(|e| format!("Delete file failed: {}", e))
-        }
+        trash::delete(&p).map_err(|e| format!("Failed to move '{}' to Recycle Bin: {}", path, e))
     })
     .await
     .map_err(|e| e.to_string())?
@@ -572,6 +624,39 @@ mod tests {
         atomic_write(&p, br#"{"ok":true}"#).unwrap();
         assert_eq!(fs::read_to_string(&p).unwrap(), r#"{"ok":true}"#);
         let _ = fs::remove_file(&p);
+    }
+
+    #[tokio::test]
+    async fn rejects_duplicate_file_folder_and_case_collision() {
+        let dir = std::env::temp_dir().join(format!("pf_dup_{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let f = dir.join("main.cpp").to_string_lossy().to_string();
+        let f_upper = dir.join("Main.cpp").to_string_lossy().to_string();
+        let sub = dir.join("src").to_string_lossy().to_string();
+        let sub_upper = dir.join("SRC").to_string_lossy().to_string();
+
+        // First file succeeds and returns path
+        let created = create_entry(f.clone(), false).await.unwrap();
+        assert_eq!(created, f);
+
+        // Exact duplicate file fails with descriptive error
+        let err_dup_file = create_entry(f.clone(), false).await.unwrap_err();
+        assert!(err_dup_file.contains("already exists"), "got: {}", err_dup_file);
+
+        // Case-insensitive duplicate file fails with descriptive error
+        let err_case_file = create_entry(f_upper, false).await.unwrap_err();
+        assert!(err_case_file.contains("already exists"), "got: {}", err_case_file);
+
+        // First folder succeeds
+        create_entry(sub.clone(), true).await.unwrap();
+
+        // Duplicate folder & case-insensitive duplicate folder fail
+        let err_dup_dir = create_entry(sub.clone(), true).await.unwrap_err();
+        assert!(err_dup_dir.contains("already exists"), "got: {}", err_dup_dir);
+        let err_case_dir = create_entry(sub_upper, true).await.unwrap_err();
+        assert!(err_case_dir.contains("already exists"), "got: {}", err_case_dir);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
 
