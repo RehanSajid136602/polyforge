@@ -99,22 +99,40 @@ pub async fn pty_spawn(
         .map_err(|e| format!("Failed to open ConPTY: {}", e))?;
 
     let mut cmd = match shell_id.as_deref() {
-        Some("cmd") => CommandBuilder::new("cmd.exe"),
+        Some("cmd") => {
+            let mut cb = CommandBuilder::new("cmd.exe");
+            cb.args(["/K", "chcp 65001 >nul"]);
+            cb
+        }
         Some("gitbash") => {
             if let Some(bash) = find_git_bash() {
                 let mut cb = CommandBuilder::new(bash);
                 cb.arg("-i");
                 cb
             } else {
-                CommandBuilder::new("powershell.exe")
+                let mut cb = CommandBuilder::new("powershell.exe");
+                cb.args([
+                    "-NoLogo",
+                    "-NoExit",
+                    "-Command",
+                    "[Console]::InputEncoding = [System.Text.Encoding]::UTF8; [Console]::OutputEncoding = [System.Text.Encoding]::UTF8; $OutputEncoding = [System.Text.Encoding]::UTF8; chcp 65001 | Out-Null",
+                ]);
+                cb
             }
         }
         _ => {
             let mut cb = CommandBuilder::new("powershell.exe");
-            cb.arg("-NoLogo");
+            cb.args([
+                "-NoLogo",
+                "-NoExit",
+                "-Command",
+                "[Console]::InputEncoding = [System.Text.Encoding]::UTF8; [Console]::OutputEncoding = [System.Text.Encoding]::UTF8; $OutputEncoding = [System.Text.Encoding]::UTF8; chcp 65001 | Out-Null",
+            ]);
             cb
         }
     };
+    cmd.env("PYTHONUTF8", "1");
+    cmd.env("PYTHONIOENCODING", "utf-8");
 
     if let Some(dir) = cwd.as_deref() {
         if !dir.is_empty() && std::path::Path::new(dir).exists() {

@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { forwardRef, useEffect, useImperativeHandle, useRef, useState } from "react";
 import { Channel, invoke } from "@tauri-apps/api/core";
 import { Terminal } from "@xterm/xterm";
 import { FitAddon } from "@xterm/addon-fit";
@@ -6,19 +6,47 @@ import { WebLinksAddon } from "@xterm/addon-web-links";
 import { RotateCcw } from "lucide-react";
 import type { ShellProfile } from "../lib/types";
 
+export interface TerminalPaneHandle {
+  sendCommand: (cmd: string) => void;
+  focus: () => void;
+}
+
 interface TerminalPaneProps {
   cwd: string | null;
   defaultShell: string;
   sessionKey?: string;
+  themeMode?: "obsidian" | "cartoon-3d";
 }
 
-export function TerminalPane({ cwd, defaultShell, sessionKey = "main-term" }: TerminalPaneProps) {
+export const TerminalPane = forwardRef<TerminalPaneHandle, TerminalPaneProps>(function TerminalPane(
+  { cwd, defaultShell, sessionKey = "main-term", themeMode = "obsidian" },
+  ref
+) {
   const containerRef = useRef<HTMLDivElement>(null);
   const termRef = useRef<Terminal | null>(null);
   const fitRef = useRef<FitAddon | null>(null);
   const [shells, setShells] = useState<ShellProfile[]>([]);
   const [activeShell, setActiveShell] = useState(defaultShell || "powershell");
   const [restartTick, setRestartTick] = useState(0);
+
+  useImperativeHandle(
+    ref,
+    () => ({
+      sendCommand: (cmd: string) => {
+        invoke("pty_write", { sessionId: sessionKey, data: `${cmd}\r` }).catch(() => {});
+        termRef.current?.focus();
+      },
+      focus: () => {
+        try {
+          fitRef.current?.fit();
+        } catch {
+          // ignore
+        }
+        termRef.current?.focus();
+      },
+    }),
+    [sessionKey]
+  );
 
   useEffect(() => {
     invoke<ShellProfile[]>("list_available_shells")
@@ -129,6 +157,41 @@ export function TerminalPane({ cwd, defaultShell, sessionKey = "main-term" }: Te
     };
   }, [activeShell, cwd, sessionKey, restartTick]);
 
+  useEffect(() => {
+    const term = termRef.current;
+    if (!term) return;
+    term.options.theme =
+      themeMode === "cartoon-3d"
+        ? {
+            background: "#16152B",
+            foreground: "#F8FAFC",
+            cursor: "#34D399",
+            selectionBackground: "rgba(56, 189, 248, 0.28)",
+            black: "#121122",
+            red: "#FB7185",
+            green: "#34D399",
+            yellow: "#FBBF24",
+            blue: "#38BDF8",
+            magenta: "#C084FC",
+            cyan: "#22D3EE",
+            white: "#F8FAFC",
+          }
+        : {
+            background: "#0D0F12",
+            foreground: "#ECEFF4",
+            cursor: "#22C55E",
+            selectionBackground: "rgba(34, 197, 94, 0.25)",
+            black: "#13161C",
+            red: "#FF5449",
+            green: "#22C55E",
+            yellow: "#EAB308",
+            blue: "#3B82F6",
+            magenta: "#9B72F2",
+            cyan: "#67E8F9",
+            white: "#ECEFF4",
+          };
+  }, [themeMode]);
+
   return (
     <div className="h-full w-full flex flex-col bg-[#0D0F12]">
       <div className="h-[24px] px-2.5 flex items-center justify-between border-b border-[#1A1E26] bg-[#13161C]/60">
@@ -158,4 +221,4 @@ export function TerminalPane({ cwd, defaultShell, sessionKey = "main-term" }: Te
       <div ref={containerRef} className="flex-1 min-h-0 px-2 py-1 overflow-hidden" />
     </div>
   );
-}
+});

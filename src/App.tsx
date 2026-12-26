@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { Channel, invoke } from "@tauri-apps/api/core";
+import { invoke } from "@tauri-apps/api/core";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { open as dialogOpen, save as dialogSave } from "@tauri-apps/plugin-dialog";
 import {
@@ -23,7 +23,7 @@ import { ExplorerPane } from "./components/ExplorerPane";
 import { SearchPane } from "./components/SearchPane";
 import { GitPane } from "./components/GitPane";
 import { SplitDiffView } from "./components/SplitDiffView";
-import { TerminalPane } from "./components/TerminalPane";
+import { TerminalPane, type TerminalPaneHandle } from "./components/TerminalPane";
 import { CommandPalette, type PaletteCommand } from "./components/CommandPalette";
 import { SettingsView } from "./components/SettingsView";
 import { TestsDrawer } from "./components/TestsDrawer";
@@ -61,7 +61,6 @@ import {
   type RailView,
   type RecentWorkspace,
   type RunBothResult,
-  type RunStreamEvent,
   type TestCase,
   type TestCaseResult,
   type ToolchainInfo,
@@ -87,6 +86,9 @@ export default function App() {
   const [recents, setRecents] = useState<RecentWorkspace[]>([]);
   const [toolchains, setToolchains] = useState<ToolchainInfo[]>([]);
   const [workspaceSymbols, setWorkspaceSymbols] = useState<WorkspaceSymbol[]>([]);
+  const terminalRef = useRef<TerminalPaneHandle>(null);
+  const [tabDragPath, setTabDragPath] = useState<string | null>(null);
+  const [tabMenu, setTabMenu] = useState<{ x: number; y: number; path: string } | null>(null);
   const [lspLabel, setLspLabel] = useState<string>("IntelliSense · Local");
   const [settings, setSettings] = useState<AppSettings>(DEFAULT_SETTINGS);
   const [gitStatus, setGitStatus] = useState<GitRepoStatus | null>(null);
@@ -247,23 +249,11 @@ export default function App() {
     [refreshExplorer, refreshGit, refreshToolchains]
   );
 
-  // Lazily probe local offline LSP server for the active language (honest status bar label)
+  // Honest status bar LSP label: only switches to server name once CodeEditor's live LSP session initializes
   useEffect(() => {
-    if (!isRunnableLanguage(activeLanguage)) {
+    if (activeLanguage !== "c" && activeLanguage !== "cpp") {
       setLspLabel("IntelliSense · Local");
-      return;
     }
-    invoke<{ available: boolean; serverName?: string | null }>("detect_local_lsp", {
-      language: activeLanguage,
-    })
-      .then((res) => {
-        if (res.available && res.serverName) {
-          setLspLabel(`IntelliSense · ${res.serverName}`);
-        } else {
-          setLspLabel("IntelliSense · Local");
-        }
-      })
-      .catch(() => setLspLabel("IntelliSense · Local"));
   }, [activeLanguage]);
 
   const openFile = useCallback(
@@ -395,46 +385,69 @@ export default function App() {
     if (settings.autoSaveOnRun && activeTab.content !== activeTab.savedContent) {
       await saveTab(activeTab);
     }
+    const ws = workspaceRoot || dirName(activeTab.path);
     setIsRunning(true);
     setDockOpen(true);
     setDockTab("output");
-    setOutputLog(`Running ${activeTab.name}…\n`);
+    setOutputLog(`Building ${activeTab.name}…\n`);
     setDiagnostics([]);
 
-    const ch = new Channel<RunStreamEvent>();
-    ch.onmessage = (ev) => {
-      if (ev.stream === "stdout" || ev.stream === "stderr") {
-        setOutputLog((prev) => prev + ev.text);
-      }
-      if (ev.diagnostics) {
-        setDiagnostics(ev.diagnostics);
-      }
-      if (ev.metrics) {
-        setLastMetrics(ev.metrics);
-      }
-    };
-
     try {
-      const metrics = await invoke<ExecutionMetrics>("run_code", {
+      const metrics = await invoke<ExecutionMetrics>("build_code", {
         filePath: activeTab.path,
         language: activeTab.language,
-        workspaceRoot: workspaceRoot || dirName(activeTab.path),
-        stdinData: "",
+        workspaceRoot: ws,
         customPath: settings.customPaths?.[activeTab.language] || undefined,
         standard: getLangStandard(activeTab.language),
-        onEvent: ch,
       });
       setLastMetrics(metrics);
       setDiagnostics(metrics.diagnostics || []);
-      if (metrics.diagnostics?.some((d) => d.severity.toLowerCase() !== "warning")) {
-        setDockTab("problems");
+      if (metrics.exitCode !== 0) {
+        setOutputLog((prev) => prev + metrics.stderr);
+        if (metrics.diagnostics?.some((d) => d.severity.toLowerCase() !== "warning")) {
+          setDockTab("problems");
+        }
+        return;
       }
+
+      // Build succeeded — execute directly inside the real interactive UTF-8 ConPTY Terminal
+      const isCmd = (settings.defaultShell || "powershell") === "cmd";
+      const quotePs = (p: string) => `'${p.replace(/'/g, "''")}'`;
+      const quoteCmd = (p: string) => `"${p}"`;
+      let runCmd = "";
+      if (activeTab.language === "c" || activeTab.language === "cpp") {
+        const stem = activeTab.name.replace(/\.[^.]+$/, "");
+        const binPath = `${ws.replace(/[\\/]+$/, "")}\\.polyforge\\build\\${activeTab.language}\\${stem}.exe`;
+        runCmd = isCmd ? quoteCmd(binPath) : `& ${quotePs(binPath)}`;
+      } else if (activeTab.language === "python") {
+        const py = settings.customPaths?.python || "python";
+        runCmd = isCmd
+          ? `${quoteCmd(py)} -u ${quoteCmd(activeTab.path)}`
+          : `& ${quotePs(py)} -u ${quotePs(activeTab.path)}`;
+      } else if (activeTab.language === "csharp") {
+        const dn = settings.customPaths?.csharp || "dotnet";
+        runCmd = isCmd
+          ? `${quoteCmd(dn)} run --nologo ${quoteCmd(activeTab.path)}`
+          : `& ${quotePs(dn)} run --nologo ${quotePs(activeTab.path)}`;
+      } else if (activeTab.language === "java") {
+        const jv = settings.customPaths?.java || "java";
+        runCmd = isCmd
+          ? `${quoteCmd(jv)} ${quoteCmd(activeTab.path)}`
+          : `& ${quotePs(jv)} ${quotePs(activeTab.path)}`;
+      }
+
+      setOutputLog((prev) => prev + (metrics.stderr || "") + "Build succeeded. Running in Terminal…\n");
+      setDockTab("terminal");
+      setTimeout(() => {
+        terminalRef.current?.focus();
+        terminalRef.current?.sendCommand(runCmd);
+      }, 60);
     } catch (e) {
       setOutputLog((prev) => prev + `\n[Error] ${String(e)}\n`);
     } finally {
       setIsRunning(false);
     }
-  }, [activeTab, settings.autoSaveOnRun, settings.customPaths, getLangStandard, saveTab, workspaceRoot, showToast]);
+  }, [activeTab, settings.autoSaveOnRun, settings.customPaths, settings.defaultShell, getLangStandard, saveTab, workspaceRoot, showToast]);
 
   const handleBuild = useCallback(async () => {
     if (!activeTab || !isRunnableLanguage(activeTab.language)) return;
@@ -1042,6 +1055,37 @@ export default function App() {
                 return (
                   <div
                     key={tab.path}
+                    draggable
+                    onDragStart={(e) => {
+                      setTabDragPath(tab.path);
+                      e.dataTransfer.setData("text/polyforge-tab", tab.path);
+                      e.dataTransfer.effectAllowed = "move";
+                    }}
+                    onDragEnd={() => setTabDragPath(null)}
+                    onDragOver={(e) => {
+                      if (!tabDragPath || tabDragPath === tab.path) return;
+                      e.preventDefault();
+                      e.dataTransfer.dropEffect = "move";
+                    }}
+                    onDrop={(e) => {
+                      e.preventDefault();
+                      const src = e.dataTransfer.getData("text/polyforge-tab") || tabDragPath;
+                      setTabDragPath(null);
+                      if (!src || src === tab.path) return;
+                      setTabs((prev) => {
+                        const fromIdx = prev.findIndex((t) => t.path === src);
+                        const toIdx = prev.findIndex((t) => t.path === tab.path);
+                        if (fromIdx < 0 || toIdx < 0) return prev;
+                        const next = [...prev];
+                        const [moved] = next.splice(fromIdx, 1);
+                        next.splice(toIdx, 0, moved);
+                        return next;
+                      });
+                    }}
+                    onContextMenu={(e) => {
+                      e.preventDefault();
+                      setTabMenu({ x: e.clientX, y: e.clientY, path: tab.path });
+                    }}
                     onClick={() => setActiveTabPath(tab.path)}
                     onAuxClick={(e) => {
                       if (e.button === 1) {
@@ -1194,7 +1238,12 @@ export default function App() {
                       diagnostics={activeDiagnostics}
                       inlineHintsEnabled={settings.inlineErrorHints}
                       workspaceSymbols={workspaceSymbols}
+                      workspaceRoot={workspaceRoot || undefined}
+                      standard={getLangStandard(activeTab.language)}
                       jumpToLine={jumpToLine}
+                      onLspStatusChange={(connected, name) => {
+                        setLspLabel(connected && name ? `IntelliSense · ${name}` : "IntelliSense · Local");
+                      }}
                       onChange={(val) =>
                         setTabs((prev) =>
                           prev.map((t) => (t.path === activeTab.path ? { ...t, content: val } : t))
@@ -1272,7 +1321,7 @@ export default function App() {
 
                     {/* Live Execution X-Ray Telemetry Strip with Number Odometer & Checkmark Draw */}
                     {lastMetrics && (
-                      <div className="flex items-center gap-2 pr-1 text-[11px] font-mono-tabular text-[#8E97A8] min-w-0 truncate shrink">
+                      <div className="flex items-center gap-2 pr-2 text-[11px] font-mono-tabular text-[#8E97A8] shrink-0 whitespace-nowrap">
                         <span className="inline-flex items-center gap-1">
                           Compile <NumberOdometer value={formatDuration(lastMetrics.compileMs)} />
                         </span>
@@ -1323,6 +1372,7 @@ export default function App() {
                     />
                     <div className={dockTab === "terminal" ? "h-full w-full" : "hidden"}>
                       <TerminalPane
+                        ref={terminalRef}
                         cwd={workspaceRoot}
                         defaultShell={settings.defaultShell}
                         themeMode={settings.themeMode || "obsidian"}
@@ -1342,7 +1392,7 @@ export default function App() {
                       >
                         <div className="flex items-start justify-between gap-2 flex-1 min-h-0">
                           <pre className="whitespace-pre-wrap select-text leading-[1.55] flex-1">
-                            {outputLog || "Press Play (Ctrl+F5) to compile and run with Execution X-Ray telemetry."}
+                            {outputLog || "Press Play (Ctrl+F5) to compile and run interactively in the Terminal."}
                           </pre>
                           {(outputLog || lastMetrics) && !isRunning && (
                             <button
@@ -1360,33 +1410,6 @@ export default function App() {
                             </button>
                           )}
                         </div>
-                        {isRunning && (
-                          <form
-                            onSubmit={(e) => {
-                              e.preventDefault();
-                              sendStdinLine(stdinDraft);
-                            }}
-                            className="flex items-center gap-2 border-t border-[#1E232D] pt-2 shrink-0"
-                          >
-                            <span className="text-[#22C55E] font-semibold select-none">&gt;</span>
-                            <input
-                              ref={stdinInputRef}
-                              autoFocus
-                              value={stdinDraft}
-                              onChange={(e) => setStdinDraft(e.target.value)}
-                              placeholder="Type stdin and press Enter…"
-                              className="flex-1 bg-transparent text-[12px] font-mono-tabular text-[#ECEFF4] placeholder-[#545D6E] focus:outline-none"
-                            />
-                            <button
-                              type="button"
-                              onClick={() => invoke("close_run_stdin").catch(() => {})}
-                              className="keycap-btn h-[22px] px-2 rounded-lg text-[10px] font-mono-tabular text-[#8E97A8] hover:text-[#ECEFF4] shrink-0 cursor-pointer"
-                              title="Send EOF (Ctrl+Z)"
-                            >
-                              EOF
-                            </button>
-                          </form>
-                        )}
                       </div>
                     )}
                     {dockTab === "problems" && (
@@ -1624,6 +1647,74 @@ export default function App() {
                 Save
               </button>
             </div>
+          </div>
+        </div>
+      )}
+
+      {/* Tab Right-Click Context Menu */}
+      {tabMenu && (
+        <div
+          className="fixed inset-0 z-50"
+          onClick={() => setTabMenu(null)}
+          onContextMenu={(e) => {
+            e.preventDefault();
+            setTabMenu(null);
+          }}
+        >
+          <div
+            className="fixed min-w-[180px] py-1 rounded-xl bg-[#15181E] border border-[#242933] shadow-2xl text-[12px] text-[#ECEFF4]"
+            style={{
+              left: Math.min(tabMenu.x, window.innerWidth - 200),
+              top: Math.min(tabMenu.y, window.innerHeight - 200),
+            }}
+            onClick={(e) => e.stopPropagation()}
+          >
+            {[
+              {
+                label: "Split Right",
+                action: () => {
+                  setRightTabPath(tabMenu.path);
+                  setSplitOpen(true);
+                },
+              },
+              {
+                label: "Close",
+                action: () => requestCloseTab(tabMenu.path),
+              },
+              {
+                label: "Close Others",
+                action: () => {
+                  const keep = tabMenu.path;
+                  setTabs((prev) => prev.filter((t) => t.path === keep));
+                  setActiveTabPath(keep);
+                },
+              },
+              {
+                label: "Copy Path",
+                action: () => {
+                  navigator.clipboard.writeText(tabMenu.path).catch(() => {});
+                  showToast("Path copied");
+                },
+              },
+              {
+                label: "Reveal in Explorer",
+                action: () => {
+                  invoke("reveal_in_explorer", { path: tabMenu.path }).catch(() => {});
+                },
+              },
+            ].map((item) => (
+              <button
+                key={item.label}
+                type="button"
+                onClick={() => {
+                  setTabMenu(null);
+                  item.action();
+                }}
+                className="w-full px-3 py-1.5 text-left hover:bg-[#1C2028] transition-colors cursor-pointer"
+              >
+                {item.label}
+              </button>
+            ))}
           </div>
         </div>
       )}
