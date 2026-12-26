@@ -1221,17 +1221,21 @@ export default function App() {
             </div>
 
             {/* Bottom Dock */}
-            {dockOpen && (
-              <>
+            {/* Bottom Dock (kept mounted so ConPTY shell survives closing/switching tabs) */}
+            <>
+                {dockOpen && (
                 <div
                   onMouseDown={(e) => {
                     resizeRef.current = { kind: "dock", start: e.clientY, orig: dockHeight };
                   }}
                   className="h-[3px] -mt-[1px] z-10 cursor-row-resize hover:bg-[#22C55E]/60 transition-colors"
                 />
+                )}
                 <div
-                  style={{ height: dockHeight }}
-                  className="pf-dock-panel shrink-0 bg-[#13161C] border-t border-[#222731] flex flex-col overflow-hidden"
+                  style={dockOpen ? { height: dockHeight } : undefined}
+                  className={`pf-dock-panel shrink-0 bg-[#13161C] border-t border-[#222731] flex flex-col overflow-hidden ${
+                    dockOpen ? "" : "hidden"
+                  }`}
                 >
                   <div className="h-[28px] pl-2.5 pr-3 border-b border-[#222731] flex items-center justify-between gap-2 min-w-0">
                     <div className="flex items-center gap-1 shrink-0">
@@ -1309,13 +1313,13 @@ export default function App() {
                       errorOutput={lastMetrics?.stderr || outputLog}
                       sourceCode={activeTab?.content || ""}
                     />
-                    {dockTab === "terminal" && (
+                    <div className={dockTab === "terminal" ? "h-full w-full" : "hidden"}>
                       <TerminalPane
                         cwd={workspaceRoot}
                         defaultShell={settings.defaultShell}
                         themeMode={settings.themeMode || "obsidian"}
                       />
-                    )}
+                    </div>
                     {dockTab === "output" && (
                       <div
                         ref={outputRef}
@@ -1427,7 +1431,6 @@ export default function App() {
                   </div>
                 </div>
               </>
-            )}
           </div>
         </div>
       )}
