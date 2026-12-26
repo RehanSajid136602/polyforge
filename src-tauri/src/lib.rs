@@ -1,11 +1,16 @@
 mod ai;
+mod dap;
 mod diagnostics;
 mod fs_ops;
 mod git;
+mod lsp;
 mod pty;
+mod symbols;
 mod toolchains;
 
 use ai::AiState;
+use dap::DapManager;
+use lsp::bridge::LspManager;
 use pty::PtyManager;
 use toolchains::runner::RunnerState;
 use toolchains::vault::VaultState;
@@ -16,6 +21,8 @@ pub fn run() {
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_shell::init())
         .manage(AiState::default())
+        .manage(DapManager::default())
+        .manage(LspManager::default())
         .manage(PtyManager::default())
         .manage(RunnerState::default())
         .manage(VaultState::default())
@@ -45,6 +52,20 @@ pub fn run() {
             fs_ops::create_new_project,
             fs_ops::create_scratch_file,
             fs_ops::save_base64_file,
+            // Offline Workspace Symbols, LSP Bridge & DAP Bridge
+            symbols::index_workspace_symbols,
+            lsp::detect_local_lsp,
+            lsp::install_clangd,
+            lsp::get_clangd_launch_args,
+            lsp::ensure_compile_commands,
+            lsp::bridge::lsp_start,
+            lsp::bridge::lsp_send,
+            lsp::bridge::lsp_stop,
+            lsp::bridge::lsp_stop_all,
+            dap::dap_detect_adapter,
+            dap::dap_start,
+            dap::dap_send,
+            dap::dap_stop,
             // ConPTY terminal
             pty::list_available_shells,
             pty::pty_spawn,
@@ -62,8 +83,9 @@ pub fn run() {
             // Diagnostics & Plain-English translator
             diagnostics::translate_diagnostics,
             diagnostics::explain_error_ai,
-            // Toolchains, Auto-Graph, Execution X-Ray, Batch Tests, Vault
+            // Toolchains, Registry, Auto-Graph, Execution X-Ray, Batch Tests, Vault
             toolchains::detect::detect_toolchains,
+            toolchains::registry::list_tool_registry,
             toolchains::autograph::get_autograph_plan,
             toolchains::autograph::eject_project,
             toolchains::runner::run_code,
@@ -79,6 +101,17 @@ pub fn run() {
             toolchains::vault::install_vault_toolchain,
             toolchains::vault::cancel_vault_install,
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running PolyForge");
+        .build(tauri::generate_context!())
+        .expect("error while running PolyForge")
+        .run(|app_handle, event| {
+            if matches!(event, tauri::RunEvent::Exit) {
+                use tauri::Manager;
+                if let Some(lsp_mgr) = app_handle.try_state::<LspManager>() {
+                    lsp_mgr.stop_all();
+                }
+                if let Some(dap_mgr) = app_handle.try_state::<DapManager>() {
+                    dap_mgr.stop();
+                }
+            }
+        });
 }
