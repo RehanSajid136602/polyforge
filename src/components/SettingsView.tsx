@@ -117,7 +117,6 @@ const KEYBINDINGS: { action: string; keys: string[]; group: string }[] = [
   { action: "Save Active File", keys: ["Ctrl", "S"], group: "Editing" },
   { action: "Run Active File", keys: ["Ctrl", "F5"], group: "Execution" },
   { action: "Build Active File", keys: ["Ctrl", "Shift", "B"], group: "Execution" },
-  { action: "Start / Continue Debug", keys: ["F5"], group: "Execution" },
   { action: "Stop Execution", keys: ["Shift", "F5"], group: "Execution" },
 ];
 
@@ -198,6 +197,18 @@ export function SettingsView({
   const [keyFilter, setKeyFilter] = useState("");
   const [vaultProgress, setVaultProgress] = useState<Record<string, VaultProgress>>({});
   const [vaultError, setVaultError] = useState<string | null>(null);
+  const [clangdStatus, setClangdStatus] = useState<{
+    available: boolean;
+    version?: string | null;
+    serverPath?: string | null;
+  } | null>(null);
+  const [clangdProg, setClangdProg] = useState<{
+    status: string;
+    downloaded: number;
+    total: number;
+    message: string;
+  } | null>(null);
+  const [clangdErr, setClangdErr] = useState<string | null>(null);
   const [aiModels, setAiModels] = useState<AiModelItem[]>([]);
   const [modelsLoading, setModelsLoading] = useState(false);
   const [modelsStatus, setModelsStatus] = useState<{ ok: boolean; text: string } | null>(null);
@@ -239,6 +250,46 @@ export function SettingsView({
       setModelsStatus({ ok: false, text: String(e) });
     } finally {
       setModelsLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    if (cat !== "toolchains") return;
+    invoke<{ available: boolean; version?: string | null; serverPath?: string | null }>(
+      "detect_local_lsp",
+      { language: "cpp" }
+    )
+      .then(setClangdStatus)
+      .catch(() => {});
+  }, [cat]);
+
+  const handleInstallClangd = async () => {
+    setClangdErr(null);
+    setClangdProg({
+      status: "downloading",
+      downloaded: 0,
+      total: 0,
+      message: "Resolving latest clangd Windows release…",
+    });
+    const ch = new Channel<{ status: string; downloaded: number; total: number; message: string }>();
+    ch.onmessage = (msg) => {
+      if (msg.status === "error") {
+        setClangdProg(null);
+        setClangdErr(msg.message);
+      } else {
+        setClangdProg(msg);
+      }
+    };
+    try {
+      const res = await invoke<{ available: boolean; version?: string | null; serverPath?: string | null }>(
+        "install_clangd",
+        { onProgress: ch }
+      );
+      setClangdStatus(res);
+      setClangdProg(null);
+    } catch (e) {
+      setClangdProg(null);
+      setClangdErr(String(e));
     }
   };
 
@@ -505,6 +556,58 @@ export function SettingsView({
           {/* 1. GENERAL */}
           {cat === "general" && (
             <div className="flex flex-col gap-6">
+              <SettingGroup title="Appearance & Theme">
+                <SettingRow
+                  title="3D Cartoon Dark Theme"
+                  description="Switch between minimalist Obsidian and glossy floating 3D cartoon panels with a circular wipe transition."
+                  highlight={isMatch("theme") || isMatch("cartoon") || isMatch("3d")}
+                >
+                  <ToggleSwitch
+                    label="3D Cartoon Dark Theme"
+                    checked={(settings.themeMode || "obsidian") === "cartoon-3d"}
+                    onChange={(v) =>
+                      triggerUpdate({ themeMode: v ? "cartoon-3d" : "obsidian" })
+                    }
+                  />
+                </SettingRow>
+                <div className="px-5 py-4 grid grid-cols-2 gap-3">
+                  <button
+                    type="button"
+                    onClick={() => triggerUpdate({ themeMode: "obsidian" })}
+                    className={`rounded-xl p-3 text-left border transition-all cursor-pointer ${
+                      (settings.themeMode || "obsidian") === "obsidian"
+                        ? "bg-[#0D0F12] border-[#22C55E]"
+                        : "bg-[#0D0F12] border-[#222731] hover:border-[#323A49]"
+                    }`}
+                  >
+                    <div className="h-[44px] rounded-lg bg-[#0E1013] border border-[#222731] p-2 flex items-center gap-1.5 mb-2">
+                      <span className="w-3 h-full rounded bg-[#15181E]" />
+                      <span className="flex-1 h-full rounded bg-[#13161C]" />
+                      <span className="w-3 h-3 rounded-full bg-[#22C55E]" />
+                    </div>
+                    <div className="text-[12.5px] font-medium text-[#ECEFF4]">Obsidian Minimal</div>
+                    <div className="text-[11px] text-[#8E97A8]">Flat matte precision chrome</div>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => triggerUpdate({ themeMode: "cartoon-3d" })}
+                    className={`rounded-xl p-3 text-left border transition-all cursor-pointer ${
+                      settings.themeMode === "cartoon-3d"
+                        ? "bg-[#16152B] border-[#A855F7]"
+                        : "bg-[#16152B] border-[#28264A] hover:border-[#38BDF8]"
+                    }`}
+                  >
+                    <div className="h-[44px] rounded-lg bg-[#121122] border-2 border-[#07060F] p-2 flex items-center gap-1.5 mb-2">
+                      <span className="w-3 h-full rounded bg-[#3B82F6] border border-[#07060F]" />
+                      <span className="flex-1 h-full rounded bg-[#1B1A32] border border-[#07060F]" />
+                      <span className="w-3 h-3 rounded-full bg-[#34D399] border border-[#07060F]" />
+                    </div>
+                    <div className="text-[12.5px] font-medium text-[#ECEFF4]">Cartoon 3D Dark</div>
+                    <div className="text-[11px] text-[#8E97A8]">Floating glossy arcade panels</div>
+                  </button>
+                </div>
+              </SettingGroup>
+
               <SettingGroup title="Workspace & Saving">
                 <SettingRow
                   title="Auto-save files"
@@ -745,6 +848,92 @@ export function SettingsView({
                   Vault install failed: {vaultError}
                 </div>
               )}
+
+              {/* C/C++ IntelliSense (clangd) 1-Click Installer Card */}
+              <div className="rounded-xl bg-[#13161C] border border-[#222731] overflow-hidden">
+                <div className="px-5 py-3.5 flex items-center justify-between gap-3">
+                  <div className="flex items-center gap-2.5 min-w-0">
+                    <span className="w-[26px] h-[22px] rounded-lg flex items-center justify-center text-[10px] font-mono-tabular font-bold text-[#0D0F12] bg-[#3B82F6] shrink-0">
+                      LS
+                    </span>
+                    <span className="text-[13.5px] font-semibold text-[#ECEFF4] truncate">
+                      C/C++ IntelliSense (clangd)
+                    </span>
+                    <span
+                      className={`inline-flex items-center gap-1.5 h-[22px] px-2 rounded-full text-[11px] font-mono-tabular border ${
+                        clangdStatus?.available
+                          ? "bg-[#003915]/80 border-[#22C55E]/30 text-[#6BFF8F]"
+                          : "bg-[#472A00]/80 border-[#F59E0B]/30 text-[#FFDDB8]"
+                      }`}
+                    >
+                      <span
+                        className="w-1.5 h-1.5 rounded-full shrink-0"
+                        style={{ backgroundColor: clangdStatus?.available ? "#22C55E" : "#F59E0B" }}
+                      />
+                      {clangdStatus?.available
+                        ? `Installed${clangdStatus.version ? ` (v${clangdStatus.version})` : ""}`
+                        : "Not Installed"}
+                    </span>
+                  </div>
+                  <button
+                    type="button"
+                    disabled={
+                      clangdProg?.status === "downloading" ||
+                      clangdProg?.status === "extracting" ||
+                      clangdProg?.status === "registering"
+                    }
+                    onClick={handleInstallClangd}
+                    className={`h-[28px] px-3 rounded-lg text-[11.5px] flex items-center gap-1.5 shrink-0 cursor-pointer disabled:opacity-50 ${
+                      clangdStatus?.available
+                        ? "keycap-btn text-[#ECEFF4]"
+                        : "keycap-emerald font-semibold"
+                    }`}
+                  >
+                    <Download size={12} strokeWidth={1.75} />
+                    {clangdStatus?.available ? "Reinstall clangd" : "Install clangd"}
+                  </button>
+                </div>
+                <div className="px-5 pb-3 flex items-center gap-2">
+                  <div
+                    title={clangdStatus?.serverPath || ""}
+                    className="flex-1 min-w-0 h-[30px] px-3 rounded-lg bg-[#0D0F12] border border-[#1E232D] flex items-center text-[11.5px] font-mono-tabular text-[#8E97A8]"
+                  >
+                    <span className="truncate">
+                      {clangdStatus?.serverPath ||
+                        "Installs to %LOCALAPPDATA%\\PolyForge\\toolchains\\clangd\\ & adds bin/ to User PATH safely"}
+                    </span>
+                  </div>
+                </div>
+                {clangdErr && (
+                  <div className="px-5 pb-3 text-[11.5px] text-[#FFB4AD]">{clangdErr}</div>
+                )}
+                {clangdProg &&
+                  ["downloading", "extracting", "registering"].includes(clangdProg.status) && (
+                    <div className="px-5 pb-3 flex flex-col gap-1.5">
+                      <div className="flex justify-between text-[11px] font-mono-tabular text-[#8E97A8]">
+                        <span>{clangdProg.message}</span>
+                        <span>
+                          {clangdProg.total > 0
+                            ? `${Math.round((clangdProg.downloaded / clangdProg.total) * 100)}%`
+                            : formatBytes(clangdProg.downloaded)}
+                        </span>
+                      </div>
+                      <div className="h-[4px] rounded-full bg-[#0D0F12] overflow-hidden">
+                        <div
+                          className="h-full bg-[#22C55E] transition-all duration-150"
+                          style={{
+                            width: `${Math.max(
+                              5,
+                              clangdProg.total > 0
+                                ? Math.round((clangdProg.downloaded / clangdProg.total) * 100)
+                                : 10
+                            )}%`,
+                          }}
+                        />
+                      </div>
+                    </div>
+                  )}
+              </div>
 
               {toolchains.map((tc) => {
                 const meta = LANGUAGE_META[tc.id as keyof typeof LANGUAGE_META];

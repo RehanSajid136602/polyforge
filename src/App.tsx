@@ -3,7 +3,6 @@ import { Channel, invoke } from "@tauri-apps/api/core";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { open as dialogOpen, save as dialogSave } from "@tauri-apps/plugin-dialog";
 import {
-  Bug,
   Camera,
   Check,
   ChevronRight,
@@ -28,7 +27,7 @@ import { TerminalPane } from "./components/TerminalPane";
 import { CommandPalette, type PaletteCommand } from "./components/CommandPalette";
 import { SettingsView } from "./components/SettingsView";
 import { TestsDrawer } from "./components/TestsDrawer";
-import { DebugControlPill, DebugPane } from "./components/DebugPane";
+import { DebugPane } from "./components/DebugPane";
 import { FloatingHintButton } from "./components/FloatingHintButton";
 import { CustomSelect } from "./components/settings/controls";
 import type { WorkspaceSymbol } from "./editor/intellisense/engine";
@@ -95,7 +94,7 @@ export default function App() {
   // Palette & Debug
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [paletteTab, setPaletteTab] = useState<"files" | "commands">("files");
-  const [debugActive, setDebugActive] = useState(false);
+  const [_debugActive, setDebugActive] = useState(false);
 
   // Execution X-Ray & Interactive Output stdin
   const [isRunning, setIsRunning] = useState(false);
@@ -699,9 +698,6 @@ export default function App() {
       } else if (e.shiftKey && e.key === "F5") {
         e.preventDefault();
         handleStop();
-      } else if (e.key === "F5") {
-        e.preventDefault();
-        setDebugActive((v) => !v);
       }
     };
     window.addEventListener("keydown", onKey);
@@ -783,11 +779,7 @@ export default function App() {
           setPaletteOpen(true);
         }}
         onRun={handleRun}
-        onDebug={() => {
-          setDebugActive((v) => !v);
-          setRailView("debug");
-          setSidebarOpen(true);
-        }}
+        onDebug={() => {}}
         onBuild={handleBuild}
         onStop={handleStop}
         onToggleSidebar={() => setSidebarOpen((v) => !v)}
@@ -797,17 +789,7 @@ export default function App() {
         onExportProofCard={handleExportProofCard}
       />
 
-      {/* Debug Floating Control Pill */}
-      {debugActive && mode === "workspace" && (
-        <DebugControlPill
-          onContinue={() => showToast("Debug Continue")}
-          onStepOver={() => showToast("Step Over")}
-          onStepInto={() => showToast("Step Into")}
-          onStepOut={() => showToast("Step Out")}
-          onRestart={() => showToast("Restart Debug")}
-          onStop={() => setDebugActive(false)}
-        />
-      )}
+      {/* Debug Floating Control Pill hidden until Part 2 real DAP adapter */}
 
       {/* Main Content Area */}
       {mode === "welcome" ? (
@@ -851,7 +833,6 @@ export default function App() {
                 { id: "explorer" as RailView, icon: Files, label: "Explorer" },
                 { id: "search" as RailView, icon: Search, label: "Search" },
                 { id: "git" as RailView, icon: FolderGit2, label: "Source Control" },
-                { id: "debug" as RailView, icon: Bug, label: "Debug" },
               ].map((item) => {
                 const Icon = item.icon;
                 const active = sidebarOpen && railView === item.id;
@@ -1031,7 +1012,7 @@ export default function App() {
                   />
                 )}
                 {railView === "debug" && (
-                  <DebugPane active={debugActive} onStart={() => setDebugActive(true)} />
+                  <DebugPane active={_debugActive} onStart={() => setDebugActive(true)} />
                 )}
               </aside>
               <div
@@ -1273,7 +1254,6 @@ export default function App() {
                           { id: "output", label: "Output" },
                           { id: "problems", label: `Problems${diagnostics.length ? ` (${diagnostics.length})` : ""}` },
                           { id: "tests", label: `Tests${testCases.length ? ` (${testCases.length})` : ""}` },
-                          { id: "debug", label: "Debug Console" },
                         ] as { id: DockTab; label: string }[]
                       ).map((t) => (
                         <button

@@ -1,6 +1,5 @@
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import {
-  Bug,
   Columns2,
   FolderGit2,
   FolderOpen,
@@ -59,7 +58,7 @@ export function TitleBar({
   onGoWelcome,
   onOpenPalette,
   onRun,
-  onDebug,
+  onDebug: _onDebug,
   onBuild,
   onStop,
   onToggleSidebar,
@@ -89,7 +88,7 @@ export function TitleBar({
         if ((e.target as HTMLElement).closest(".tauri-no-drag")) return;
         win?.toggleMaximize();
       }}
-      className="h-[42px] shrink-0 bg-[#13161C] border-b border-[#222731] flex items-center justify-between px-2.5 gap-2 select-none"
+      className="pf-titlebar h-[42px] shrink-0 bg-[#13161C] border-b border-[#222731] flex items-center justify-between px-2.5 gap-2 select-none"
     >
       {/* Left Cluster */}
       <div className="flex items-center gap-2 min-w-0 tauri-no-drag">
@@ -165,7 +164,7 @@ export function TitleBar({
           <div className="flex items-center gap-1 p-0.5 rounded-[8px] bg-[#0D0F12] border border-[#222731]">
             {/* Read-only Auto-Detected Toolchain Pill */}
             <div
-              className="flex items-center gap-1.5 h-[26px] px-2 rounded-lg text-[11px] font-mono-tabular text-[#ECEFF4] bg-[#15181E] border border-[#222731]"
+              className="pf-toolchain-pill flex items-center gap-1.5 h-[26px] px-2 rounded-lg text-[11px] font-mono-tabular text-[#ECEFF4] bg-[#15181E] border border-[#222731]"
               title={
                 activeToolchain?.available
                   ? `Auto-detected ${activeToolchain.compiler} ${activeToolchain.version || ""}`
@@ -185,24 +184,16 @@ export function TitleBar({
               disabled={isRunning}
               aria-label="Run (Ctrl+F5)"
               title="Run (Ctrl+F5)"
-              className="keycap-emerald h-[26px] w-[28px] rounded-lg flex items-center justify-center cursor-pointer disabled:opacity-50"
+              className="pf-btn-play keycap-emerald h-[26px] w-[28px] rounded-lg flex items-center justify-center cursor-pointer disabled:opacity-50"
             >
               <Play size={13} strokeWidth={2} fill="currentColor" />
-            </button>
-            <button
-              onClick={onDebug}
-              aria-label="Debug (F5)"
-              title="Debug (F5)"
-              className="keycap-btn h-[26px] w-[26px] rounded-lg flex items-center justify-center text-[#F59E0B] cursor-pointer"
-            >
-              <Bug size={13} strokeWidth={1.5} />
             </button>
             <button
               onClick={onBuild}
               disabled={isRunning}
               aria-label="Build (Ctrl+Shift+B)"
               title="Build (Ctrl+Shift+B)"
-              className="keycap-btn h-[26px] w-[26px] rounded-lg flex items-center justify-center text-[#ECEFF4] cursor-pointer disabled:opacity-45"
+              className="pf-btn-build keycap-btn h-[26px] w-[26px] rounded-lg flex items-center justify-center text-[#ECEFF4] cursor-pointer disabled:opacity-45"
             >
               <Hammer size={13} strokeWidth={1.5} />
             </button>
@@ -213,8 +204,8 @@ export function TitleBar({
               title="Stop (Shift+F5)"
               className={`h-[26px] w-[26px] rounded-lg flex items-center justify-center border transition-colors ${
                 isRunning
-                  ? "bg-[#3B1211] border-[#FF5449]/60 text-[#FF5449] hover:bg-[#4d1715] cursor-pointer"
-                  : "bg-[#15181E] border-[#222731] text-[#4B5263] cursor-not-allowed"
+                  ? "pf-btn-stop-active bg-[#3B1211] border-[#FF5449]/60 text-[#FF5449] hover:bg-[#4d1715] cursor-pointer"
+                  : "pf-btn-stop-idle bg-[#15181E] border-[#222731] text-[#4B5263] cursor-not-allowed"
               }`}
             >
               <Square size={11} strokeWidth={2} fill={isRunning ? "currentColor" : "none"} />
