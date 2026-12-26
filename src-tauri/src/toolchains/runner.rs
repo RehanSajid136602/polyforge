@@ -6,7 +6,6 @@ use std::collections::HashMap;
 use std::fs;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -439,10 +438,98 @@ fn run_with_job_object(
     }
 }
 
+fn compile_for_build(
+    file_path: &str,
+    language: &str,
+    workspace_root: &str,
+    cancel_flag: Option<&Arc<AtomicBool>>,
+) -> Result<(String, Vec<String>, u64, String, String, String, String), String> {
+    let tc = resolve_compiler(language, Some(workspace_root), None);
+    if !tc.available {
+        return Err(format!(
+            "{} toolchain is not installed. Open Settings → Languages & Toolchains to install it in 1 click.",
+            tc.label
+        ));
+    }
+    let exe_path = tc.path.clone().unwrap_or_default();
+    let version = tc.version.clone().unwrap_or_else(|| "unknown".into());
+    let plan = build_plan_for_file(file_path, language);
+    let flags_str = plan.extra_flags.join(" ");
+
+    match language {
+        "c" | "cpp" => compile_if_needed(file_path, language, workspace_root, cancel_flag),
+        "python" => {
+            let args = vec!["-m".into(), "py_compile".into(), file_path.into()];
+            let (stdout, stderr, exit_code, ms, _mem, timed_out) =
+                run_with_job_object(&exe_path, &args, workspace_root, "", 30_000, cancel_flag)?;
+            let combined = format!("{}{}", stderr, stdout);
+            if timed_out {
+                return Err(format!("__COMPILE_FAIL__Build timed out after 30s.\n{}__MS__{}", combined, ms));
+            }
+            if exit_code != 0 {
+                return Err(format!("__COMPILE_FAIL__{}__MS__{}", combined, ms));
+            }
+            Ok((exe_path, args, ms, tc.compiler, version, "-m py_compile".into(), stderr))
+        }
+        "java" => {
+            let out_dir = build_output_dir(workspace_root, "java");
+            let javac_path = Path::new(&exe_path)
+                .parent()
+                .map(|p| p.join(if cfg!(windows) { "javac.exe" } else { "javac" }))
+                .filter(|p| p.exists())
+                .map(|p| p.to_string_lossy().to_string())
+                .unwrap_or_else(|| "javac".to_string());
+            let args = vec![
+                "-d".into(),
+                out_dir.to_string_lossy().to_string(),
+                file_path.into(),
+            ];
+            let (stdout, stderr, exit_code, ms, _mem, timed_out) =
+                run_with_job_object(&javac_path, &args, workspace_root, "", 30_000, cancel_flag)?;
+            let combined = format!("{}{}", stderr, stdout);
+            if timed_out {
+                return Err(format!("__COMPILE_FAIL__Build timed out after 30s.\n{}__MS__{}", combined, ms));
+            }
+            if exit_code != 0 {
+                return Err(format!("__COMPILE_FAIL__{}__MS__{}", combined, ms));
+            }
+            Ok((javac_path, args, ms, "javac".into(), version, "-d".into(), stderr))
+        }
+        "csharp" => {
+            // Check for a .csproj in the file's directory first; otherwise use .NET 10 file-based build
+            let file_dir = Path::new(file_path).parent();
+            let csproj = file_dir
+                .and_then(|d| fs::read_dir(d).ok())
+                .and_then(|entries| {
+                    entries
+                        .filter_map(|e| e.ok())
+                        .map(|e| e.path())
+                        .find(|p| p.extension().and_then(|x| x.to_str()) == Some("csproj"))
+                });
+            let target = csproj
+                .map(|p| p.to_string_lossy().to_string())
+                .unwrap_or_else(|| file_path.to_string());
+            let args = vec!["build".into(), "--nologo".into(), target];
+            let (stdout, stderr, exit_code, ms, _mem, timed_out) =
+                run_with_job_object(&exe_path, &args, workspace_root, "", 60_000, cancel_flag)?;
+            let combined = format!("{}{}", stderr, stdout);
+            if timed_out {
+                return Err(format!("__COMPILE_FAIL__Build timed out after 60s.\n{}__MS__{}", combined, ms));
+            }
+            if exit_code != 0 {
+                return Err(format!("__COMPILE_FAIL__{}__MS__{}", combined, ms));
+            }
+            Ok((exe_path, args, ms, tc.compiler, version, flags_str, stderr))
+        }
+        _ => compile_if_needed(file_path, language, workspace_root, cancel_flag),
+    }
+}
+
 fn compile_if_needed(
     file_path: &str,
     language: &str,
     workspace_root: &str,
+    cancel_flag: Option<&Arc<AtomicBool>>,
 ) -> Result<(String, Vec<String>, u64, String, String, String, String), String> {
     let tc = resolve_compiler(language, Some(workspace_root), None);
     if !tc.available {
@@ -463,38 +550,44 @@ fn compile_if_needed(
             let bin_path = out_dir.join(format!("{}.exe", stem));
             let bin_str = bin_path.to_string_lossy().to_string();
 
-            let mut cmd = Command::new(&exe_path);
+            let mut args: Vec<String> = Vec::new();
             for f in &plan.extra_flags {
                 if !f.starts_with("-l") {
-                    cmd.arg(f);
+                    args.push(f.clone());
                 }
             }
             for inc in &plan.include_dirs {
-                cmd.arg("-I").arg(inc);
+                args.push("-I".into());
+                args.push(inc.clone());
             }
             for src in &plan.sources {
-                cmd.arg(src);
+                args.push(src.clone());
             }
-            cmd.arg("-o").arg(&bin_str);
+            args.push("-o".into());
+            args.push(bin_str.clone());
             for f in &plan.extra_flags {
                 if f.starts_with("-l") {
-                    cmd.arg(f);
+                    args.push(f.clone());
                 }
             }
-            cmd.current_dir(workspace_root);
-            #[cfg(target_os = "windows")]
-            {
-                use std::os::windows::process::CommandExt;
-                cmd.creation_flags(0x08000000);
-            }
 
-            let t0 = Instant::now();
-            let out = cmd.output().map_err(|e| format!("Failed to invoke compiler: {}", e))?;
-            let compile_ms = t0.elapsed().as_millis() as u64;
-            let stderr = String::from_utf8_lossy(&out.stderr).replace("\r\n", "\n");
-            let stdout = String::from_utf8_lossy(&out.stdout).replace("\r\n", "\n");
-            if !out.status.success() {
-                return Err(format!("__COMPILE_FAIL__{}__MS__{}", format!("{}{}", stderr, stdout), compile_ms));
+            let (stdout, stderr, exit_code, compile_ms, _mem, timed_out) =
+                run_with_job_object(&exe_path, &args, workspace_root, "", 45_000, cancel_flag)?;
+            let combined = format!("{}{}", stderr, stdout);
+            if timed_out {
+                return Err(format!(
+                    "__COMPILE_FAIL__Compilation timed out after 45s.\n{}__MS__{}",
+                    combined, compile_ms
+                ));
+            }
+            if cancel_flag.map(|f| f.load(Ordering::Relaxed)).unwrap_or(false) {
+                return Err(format!(
+                    "__COMPILE_FAIL__Compilation cancelled by user.\n{}__MS__{}",
+                    combined, compile_ms
+                ));
+            }
+            if exit_code != 0 {
+                return Err(format!("__COMPILE_FAIL__{}__MS__{}", combined, compile_ms));
             }
             Ok((bin_str, vec![], compile_ms, tc.compiler, version, flags_str, stderr))
         }
@@ -527,7 +620,7 @@ pub fn execute_single_sync(
             .unwrap_or_else(|| ".".to_string())
     };
 
-    match compile_if_needed(file_path, language, &cwd) {
+    match compile_if_needed(file_path, language, &cwd, cancel_flag) {
         Ok((run_exe, run_args, compile_ms, compiler, version, flags, compile_warnings)) => {
             match run_with_job_object(&run_exe, &run_args, &cwd, stdin_data, timeout_ms, cancel_flag) {
                 Ok((stdout, stderr, exit_code, run_ms, peak_mem, timed_out)) => {
@@ -963,7 +1056,7 @@ pub async fn run_code(
                 .unwrap_or_else(|| ".".to_string())
         };
 
-        let result = match compile_if_needed(&file_path, &language, &cwd) {
+        let result = match compile_if_needed(&file_path, &language, &cwd, Some(&cancel)) {
             Ok((run_exe, run_args, compile_ms, compiler, version, flags, compile_warnings)) => {
                 if !compile_warnings.is_empty() {
                     let _ = ch.send(RunStreamEvent {
@@ -1112,12 +1205,15 @@ pub async fn run_code(
 
 #[tauri::command]
 pub async fn build_code(
+    state: State<'_, RunnerState>,
     file_path: String,
     language: String,
     workspace_root: String,
 ) -> Result<ExecutionMetrics, String> {
+    state.cancel_flag.store(false, Ordering::Relaxed);
+    let cancel = state.cancel_flag.clone();
     tokio::task::spawn_blocking(move || {
-        match compile_if_needed(&file_path, &language, &workspace_root) {
+        match compile_for_build(&file_path, &language, &workspace_root, Some(&cancel)) {
             Ok((_bin, _args, compile_ms, compiler, version, flags, warnings)) => {
                 let diags = parse_diagnostics(&language, &warnings);
                 Ok(ExecutionMetrics {
@@ -1225,7 +1321,7 @@ pub async fn run_batch_tests(
 ) -> Result<Vec<TestCaseResult>, String> {
     tokio::task::spawn_blocking(move || {
         let (run_exe, run_args, _compile_ms, _c, _v, _f, _w) =
-            compile_if_needed(&file_path, &language, &workspace_root)
+            compile_if_needed(&file_path, &language, &workspace_root, None)
                 .map_err(|e| e.replace("__COMPILE_FAIL__", ""))?;
 
         let handles: Vec<_> = cases
