@@ -104,7 +104,7 @@ static CS_RE: Lazy<Regex> = Lazy::new(|| {
     Regex::new(r"^(?P<file>[^(\r\n]+)\((?P<line>\d+),(?P<col>\d+)\):\s*(?P<sev>error|warning)\s*(?P<code>CS\d+):\s*(?P<msg>.+)$").unwrap()
 });
 static JAVA_RE: Lazy<Regex> = Lazy::new(|| {
-    Regex::new(r"^(?P<file>[^:\r\n]+\.java):(?P<line>\d+):\s*(?P<sev>error|warning):\s*(?P<msg>.+)$").unwrap()
+    Regex::new(r"^(?P<file>(?:[A-Za-z]:)?[^:\r\n]+\.java):(?P<line>\d+):\s*(?P<sev>error|warning):\s*(?P<msg>.+)$").unwrap()
 });
 static PY_TRACE_RE: Lazy<Regex> = Lazy::new(|| {
     Regex::new(r#"^\s*File "(?P<file>[^"]+)", line (?P<line>\d+)"#).unwrap()
@@ -117,8 +117,9 @@ pub fn translate_message(raw: &str) -> String {
         }
     }
     let trimmed = raw.trim();
-    if trimmed.len() > 88 {
-        format!("{}…", &trimmed[..85])
+    if trimmed.chars().count() > 88 {
+        let prefix: String = trimmed.chars().take(85).collect();
+        format!("{}…", prefix)
     } else {
         trimmed.to_string()
     }
@@ -302,5 +303,23 @@ mod tests {
         assert_eq!(d.len(), 1);
         assert_eq!(d[0].code.as_deref(), Some("CS1002"));
         assert!(d[0].plain_hint.contains("semicolon"));
+    }
+
+    #[test]
+    fn parses_java_windows_drive_path() {
+        let out = r"C:\Users\dev\Main.java:9: error: ';' expected";
+        let d = parse_diagnostics("java", out);
+        assert_eq!(d.len(), 1);
+        assert_eq!(d[0].file.as_deref(), Some(r"C:\Users\dev\Main.java"));
+        assert_eq!(d[0].line, 9);
+        assert!(d[0].plain_hint.contains("semicolon"));
+    }
+
+    #[test]
+    fn truncates_long_utf8_message_without_panic() {
+        let long_msg = "é".repeat(120);
+        let translated = translate_message(&long_msg);
+        assert!(translated.ends_with('…'));
+        assert_eq!(translated.chars().count(), 86);
     }
 }

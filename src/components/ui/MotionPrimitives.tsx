@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { X } from "lucide-react";
+import { AlertCircle, X } from "lucide-react";
 
 const DIGITS = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9];
 
@@ -73,6 +73,7 @@ export function CheckmarkDraw({
 export interface ToastItem {
   id: number;
   message: string;
+  variant?: "success" | "error";
 }
 
 /**
@@ -113,11 +114,19 @@ export function ToastStack({
                 zIndex: 30 - index,
                 boxShadow: "0 10px 26px rgba(0, 0, 0, 0.5)",
               }}
-              className="pointer-events-auto absolute bottom-0 left-0 right-0 h-[36px] px-3 rounded-xl bg-[#1C2028] border border-[#242933] flex items-center justify-between gap-2 text-[12px] text-[#ECEFF4] transition-all duration-220 ease-out origin-bottom"
+              className={`pointer-events-auto absolute bottom-0 left-0 right-0 min-h-[36px] px-3 py-1.5 rounded-xl flex items-center justify-between gap-2 text-[12px] transition-all duration-220 ease-out origin-bottom border ${
+                t.variant === "error"
+                  ? "bg-[#3B1211] border-[#FF5449]/60 text-[#FFB4AD]"
+                  : "bg-[#1C2028] border-[#242933] text-[#ECEFF4]"
+              }`}
             >
               <div className="flex items-center gap-2 min-w-0">
-                <CheckmarkDraw size={13} color="#22C55E" />
-                <span className="truncate">{t.message}</span>
+                {t.variant === "error" ? (
+                  <AlertCircle size={13} strokeWidth={1.75} className="text-[#FF5449] shrink-0" />
+                ) : (
+                  <CheckmarkDraw size={13} color="#22C55E" />
+                )}
+                <span className="break-words">{t.message}</span>
               </div>
               <button
                 type="button"

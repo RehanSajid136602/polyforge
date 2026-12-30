@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { invoke } from "@tauri-apps/api/core";
+import { Channel, invoke } from "@tauri-apps/api/core";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { open as dialogOpen, save as dialogSave } from "@tauri-apps/plugin-dialog";
 import {
@@ -61,6 +61,7 @@ import {
   type RailView,
   type RecentWorkspace,
   type RunBothResult,
+  type RunStreamEvent,
   type TestCase,
   type TestCaseResult,
   type ToolchainInfo,
@@ -90,6 +91,7 @@ export default function App() {
   const [tabDragPath, setTabDragPath] = useState<string | null>(null);
   const [tabMenu, setTabMenu] = useState<{ x: number; y: number; path: string } | null>(null);
   const [lspLabel, setLspLabel] = useState<string>("IntelliSense · Local");
+  const [lspTitle, setLspTitle] = useState<string>("");
   const [settings, setSettings] = useState<AppSettings>(DEFAULT_SETTINGS);
   const [gitStatus, setGitStatus] = useState<GitRepoStatus | null>(null);
 
@@ -98,14 +100,13 @@ export default function App() {
   const [paletteTab, setPaletteTab] = useState<"files" | "commands">("files");
   const [_debugActive, setDebugActive] = useState(false);
 
-  // Execution X-Ray & Interactive Output stdin
+  // Execution X-Ray
   const [isRunning, setIsRunning] = useState(false);
+  const [interactiveRunning, setInteractiveRunning] = useState(false);
   const [outputLog, setOutputLog] = useState("");
-  const [stdinDraft, setStdinDraft] = useState("");
   const [lastMetrics, setLastMetrics] = useState<ExecutionMetrics | null>(null);
   const [diagnostics, setDiagnostics] = useState<CompilerDiagnostic[]>([]);
   const outputRef = useRef<HTMLDivElement>(null);
-  const stdinInputRef = useRef<HTMLInputElement>(null);
   const stickyBottomRef = useRef(true);
 
   // Batch Tests
@@ -386,11 +387,62 @@ export default function App() {
       await saveTab(activeTab);
     }
     const ws = workspaceRoot || dirName(activeTab.path);
+    const timeoutSecs = settings.executionTimeoutSec || 15;
+    const useInteractive = Boolean(settings.runInInteractiveTerminal);
+
     setIsRunning(true);
+    setInteractiveRunning(false);
     setDockOpen(true);
+    setDiagnostics([]);
+
+    if (!useInteractive) {
+      // Non-interactive Win32 Job Object execution -> streams into Output tab
+      setDockTab("output");
+      setOutputLog(settings.clearTerminalBeforeRun ? "" : `Running ${activeTab.name}…\n`);
+      const channel = new Channel<RunStreamEvent>();
+      channel.onmessage = (ev) => {
+        if (ev.stream === "stdout" || ev.stream === "stderr" || ev.stream === "system") {
+          if (ev.text) setOutputLog((prev) => prev + ev.text);
+        }
+        if (ev.diagnostics) {
+          setDiagnostics(ev.diagnostics);
+        }
+        if (ev.metrics) {
+          setLastMetrics(ev.metrics);
+        }
+      };
+      try {
+        const metrics = await invoke<ExecutionMetrics>("run_code", {
+          filePath: activeTab.path,
+          language: activeTab.language,
+          workspaceRoot: ws,
+          customPath: settings.customPaths?.[activeTab.language] || undefined,
+          standard: getLangStandard(activeTab.language),
+          timeoutSecs,
+          onEvent: channel,
+        });
+        setLastMetrics(metrics);
+        setDiagnostics(metrics.diagnostics || []);
+        if (metrics.timedOut) {
+          setOutputLog((prev) => prev + `\n[Timed out after ${timeoutSecs}s]\n`);
+        }
+        if (
+          metrics.exitCode !== 0 &&
+          metrics.diagnostics?.some((d) => d.severity.toLowerCase() !== "warning")
+        ) {
+          setDockTab("problems");
+        }
+      } catch (e) {
+        setOutputLog((prev) => prev + `\n[Error] ${String(e)}\n`);
+      } finally {
+        setIsRunning(false);
+      }
+      return;
+    }
+
+    // Interactive ConPTY Terminal execution
     setDockTab("output");
     setOutputLog(`Building ${activeTab.name}…\n`);
-    setDiagnostics([]);
 
     try {
       const metrics = await invoke<ExecutionMetrics>("build_code", {
@@ -411,43 +463,59 @@ export default function App() {
       }
 
       // Build succeeded — execute directly inside the real interactive UTF-8 ConPTY Terminal
-      const isCmd = (settings.defaultShell || "powershell") === "cmd";
+      const shell = settings.defaultShell || "powershell";
+      const isCmd = shell === "cmd";
+      const isBash = shell === "gitbash";
       const quotePs = (p: string) => `'${p.replace(/'/g, "''")}'`;
       const quoteCmd = (p: string) => `"${p}"`;
+      const quoteBash = (p: string) => `'${p.replace(/\\/g, "/").replace(/'/g, "'\\''")}'`;
+      const q = (p: string) => (isCmd ? quoteCmd(p) : isBash ? quoteBash(p) : quotePs(p));
+      const resolvedExe =
+        settings.customPaths?.[activeTab.language] ||
+        (activeToolchain?.available && activeToolchain.path ? activeToolchain.path : "");
+
       let runCmd = "";
       if (activeTab.language === "c" || activeTab.language === "cpp") {
         const stem = activeTab.name.replace(/\.[^.]+$/, "");
         const binPath = `${ws.replace(/[\\/]+$/, "")}\\.polyforge\\build\\${activeTab.language}\\${stem}.exe`;
-        runCmd = isCmd ? quoteCmd(binPath) : `& ${quotePs(binPath)}`;
+        runCmd = isCmd || isBash ? q(binPath) : `& ${q(binPath)}`;
       } else if (activeTab.language === "python") {
-        const py = settings.customPaths?.python || "python";
-        runCmd = isCmd
-          ? `${quoteCmd(py)} -u ${quoteCmd(activeTab.path)}`
-          : `& ${quotePs(py)} -u ${quotePs(activeTab.path)}`;
+        const py = resolvedExe || "python";
+        runCmd = isCmd || isBash ? `${q(py)} -u ${q(activeTab.path)}` : `& ${q(py)} -u ${q(activeTab.path)}`;
       } else if (activeTab.language === "csharp") {
-        const dn = settings.customPaths?.csharp || "dotnet";
-        runCmd = isCmd
-          ? `${quoteCmd(dn)} run --nologo ${quoteCmd(activeTab.path)}`
-          : `& ${quotePs(dn)} run --nologo ${quotePs(activeTab.path)}`;
+        const dn = resolvedExe || "dotnet";
+        runCmd =
+          isCmd || isBash
+            ? `${q(dn)} run --nologo ${q(activeTab.path)}`
+            : `& ${q(dn)} run --nologo ${q(activeTab.path)}`;
       } else if (activeTab.language === "java") {
-        const jv = settings.customPaths?.java || "java";
-        runCmd = isCmd
-          ? `${quoteCmd(jv)} ${quoteCmd(activeTab.path)}`
-          : `& ${quotePs(jv)} ${quotePs(activeTab.path)}`;
+        const jv = resolvedExe || "java";
+        runCmd = isCmd || isBash ? `${q(jv)} ${q(activeTab.path)}` : `& ${q(jv)} ${q(activeTab.path)}`;
       }
 
       setOutputLog((prev) => prev + (metrics.stderr || "") + "Build succeeded. Running in Terminal…\n");
       setDockTab("terminal");
-      setTimeout(() => {
-        terminalRef.current?.focus();
-        terminalRef.current?.sendCommand(runCmd);
-      }, 60);
+      setInteractiveRunning(true);
+      await terminalRef.current?.waitUntilReadyAndRun(runCmd, Boolean(settings.clearTerminalBeforeRun));
     } catch (e) {
       setOutputLog((prev) => prev + `\n[Error] ${String(e)}\n`);
     } finally {
       setIsRunning(false);
     }
-  }, [activeTab, settings.autoSaveOnRun, settings.customPaths, settings.defaultShell, getLangStandard, saveTab, workspaceRoot, showToast]);
+  }, [
+    activeTab,
+    activeToolchain,
+    settings.autoSaveOnRun,
+    settings.clearTerminalBeforeRun,
+    settings.customPaths,
+    settings.defaultShell,
+    settings.executionTimeoutSec,
+    settings.runInInteractiveTerminal,
+    getLangStandard,
+    saveTab,
+    workspaceRoot,
+    showToast,
+  ]);
 
   const handleBuild = useCallback(async () => {
     if (!activeTab || !isRunnableLanguage(activeTab.language)) return;
@@ -473,10 +541,14 @@ export default function App() {
   }, [activeTab, saveTab, workspaceRoot, settings.customPaths, getLangStandard]);
 
   const handleStop = useCallback(() => {
+    if (interactiveRunning) {
+      terminalRef.current?.sendInterrupt();
+      setInteractiveRunning(false);
+    }
     invoke("stop_execution").catch(() => {});
     setIsRunning(false);
     setDebugActive(false);
-  }, []);
+  }, [interactiveRunning]);
 
   const handleEject = useCallback(async () => {
     if (!activeTab || !workspaceRoot) return;
@@ -597,17 +669,6 @@ export default function App() {
       el.scrollTop = el.scrollHeight;
     }
   }, [outputLog, isRunning]);
-
-  const sendStdinLine = useCallback(
-    async (line: string) => {
-      if (!isRunning) return;
-      setOutputLog((prev) => `${prev}${prev && !prev.endsWith("\n") && !prev.endsWith(" ") ? " " : ""}${line}\n`);
-      setStdinDraft("");
-      stickyBottomRef.current = true;
-      await invoke("send_run_stdin", { data: `${line}\n` }).catch(() => {});
-    },
-    [isRunning]
-  );
 
   const forceRemoveTab = useCallback((path: string) => {
     setTabs((prev) => {
@@ -780,7 +841,7 @@ export default function App() {
         dirty={Boolean(gitStatus?.dirty)}
         activeLanguage={activeLanguage}
         activeToolchain={activeToolchain}
-        isRunning={isRunning}
+        isRunning={isRunning || interactiveRunning}
         showWorkspaceControls={mode === "workspace"}
         sidebarOpen={sidebarOpen}
         dockOpen={dockOpen}
@@ -1241,8 +1302,15 @@ export default function App() {
                       workspaceRoot={workspaceRoot || undefined}
                       standard={getLangStandard(activeTab.language)}
                       jumpToLine={jumpToLine}
-                      onLspStatusChange={(connected, name) => {
-                        setLspLabel(connected && name ? `IntelliSense · ${name}` : "IntelliSense · Local");
+                      onLspStatusChange={(connected, name, error) => {
+                        setLspLabel(
+                          connected && name
+                            ? `IntelliSense · ${name}`
+                            : error
+                            ? "IntelliSense · Local (!)"
+                            : "IntelliSense · Local"
+                        );
+                        setLspTitle(connected ? `${name} connected` : error || "Using local IntelliSense engine");
                       }}
                       onChange={(val) =>
                         setTabs((prev) =>
@@ -1385,9 +1453,6 @@ export default function App() {
                           const el = e.currentTarget;
                           stickyBottomRef.current = el.scrollHeight - el.scrollTop - el.clientHeight < 36;
                         }}
-                        onClick={() => {
-                          if (isRunning) stdinInputRef.current?.focus();
-                        }}
                         className="h-full overflow-auto p-3 text-[12px] font-mono-tabular text-[#ECEFF4] bg-[#0D0F12] flex flex-col justify-between gap-2 cursor-text"
                       >
                         <div className="flex items-start justify-between gap-2 flex-1 min-h-0">
@@ -1485,7 +1550,9 @@ export default function App() {
                 : "Toolchain missing"}
             </span>
           )}
-          <span className="text-[#8E97A8]">{lspLabel}</span>
+          <span className="text-[#8E97A8]" title={lspTitle}>
+            {lspLabel}
+          </span>
         </div>
         <div className="flex items-center gap-3">
           {diagnostics.length > 0 && (

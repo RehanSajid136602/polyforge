@@ -187,35 +187,6 @@ pub fn get_clangd_launch_args() -> Vec<String> {
     build_clangd_args(drivers.as_deref())
 }
 
-#[cfg(target_os = "windows")]
-fn add_dir_to_user_path_safe(bin_dir: &str) -> Result<(), String> {
-    // Uses .NET [Environment]::SetEnvironmentVariable(..., 'User') — never `setx` (avoids 1024-char truncation!)
-    let ps_get = "[Environment]::GetEnvironmentVariable('Path', 'User')";
-    let mut get_cmd = Command::new("powershell.exe");
-    get_cmd.args(["-NoProfile", "-Command", ps_get]);
-    use std::os::windows::process::CommandExt;
-    get_cmd.creation_flags(0x08000000);
-    let out = get_cmd.output().map_err(|e| e.to_string())?;
-    let current = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    let (updated, changed) = dedup_path_append(&current, bin_dir);
-    if !changed {
-        return Ok(());
-    }
-    let escaped = updated.replace('\'', "''");
-    let ps_set = format!(
-        "[Environment]::SetEnvironmentVariable('Path', '{}', 'User')",
-        escaped
-    );
-    let mut set_cmd = Command::new("powershell.exe");
-    set_cmd.args(["-NoProfile", "-Command", &ps_set]);
-    set_cmd.creation_flags(0x08000000);
-    let res = set_cmd.output().map_err(|e| e.to_string())?;
-    if !res.status.success() {
-        return Err(String::from_utf8_lossy(&res.stderr).to_string());
-    }
-    Ok(())
-}
-
 #[tauri::command]
 pub async fn detect_local_lsp(language: String) -> Result<LocalLspStatus, String> {
     tokio::task::spawn_blocking(move || {
@@ -441,29 +412,17 @@ pub async fn install_clangd(on_progress: Channel<ClangdProgress>) -> Result<Loca
                 .to_string(),
         );
     }
-    let bin_dir = PathBuf::from(&exe_path)
+    let _bin_dir = PathBuf::from(&exe_path)
         .parent()
         .map(|p| p.to_string_lossy().to_string())
         .unwrap_or_default();
-
-    let _ = on_progress.send(ClangdProgress {
-        status: "registering".into(),
-        downloaded,
-        total,
-        message: "Adding clangd bin/ to Windows User PATH…".into(),
-    });
-
-    #[cfg(target_os = "windows")]
-    {
-        let _ = add_dir_to_user_path_safe(&bin_dir);
-    }
 
     let version = read_clangd_version(&exe_path);
     let _ = on_progress.send(ClangdProgress {
         status: "ready".into(),
         downloaded,
         total,
-        message: format!("clangd {} ready", version.as_deref().unwrap_or(&tag)),
+        message: format!("clangd {} ready (Vault-only)", version.as_deref().unwrap_or(&tag)),
     });
 
     Ok(LocalLspStatus {
@@ -475,7 +434,7 @@ pub async fn install_clangd(on_progress: Channel<ClangdProgress>) -> Result<Loca
     })
 }
 
-/// Auto-generate a minimal `.polyforge/compile_commands.json` so `clangd` resolves C++23 headers zero-config.
+/// Auto-generate a minimal `.polyforge/compile_commands.json` so `clangd` resolves C/C++ headers zero-config.
 #[tauri::command]
 pub async fn ensure_compile_commands(
     workspace_root: String,
@@ -502,21 +461,61 @@ pub async fn ensure_compile_commands(
             &file_path,
             Some(&standard),
         );
-        let mut arguments: Vec<String> = vec!["g++".into()];
-        arguments.extend(plan.extra_flags.into_iter().filter(|f| !f.starts_with("-l")));
-        for inc in plan.include_dirs {
-            arguments.push("-I".into());
-            arguments.push(inc);
+        let is_c_entry = {
+            let ext = Path::new(&file_path)
+                .extension()
+                .and_then(|s| s.to_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            ext == "c" || (standard.starts_with('c') && !standard.starts_with("c++"))
+        };
+        let mut base_flags: Vec<String> = plan
+            .extra_flags
+            .into_iter()
+            .filter(|f| !f.starts_with("-l"))
+            .collect();
+        if is_c_entry {
+            for f in &mut base_flags {
+                if f.starts_with("-std=c++") {
+                    *f = format!("-std={}", if standard.starts_with('c') && !standard.starts_with("c++") { &standard } else { "c17" });
+                }
+            }
         }
-        arguments.push("-c".into());
-        arguments.push(file_path.clone());
+        let include_flags: Vec<String> = plan
+            .include_dirs
+            .into_iter()
+            .flat_map(|inc| vec!["-I".to_string(), inc])
+            .collect();
 
-        let entry = serde_json::json!([{
-            "directory": workspace_root,
-            "arguments": arguments,
-            "file": file_path
-        }]);
-        let json = serde_json::to_string_pretty(&entry).map_err(|e| e.to_string())?;
+        let mut sources = plan.sources;
+        if sources.is_empty() {
+            sources.push(file_path.clone());
+        } else if !sources.iter().any(|s| s.eq_ignore_ascii_case(&file_path)) {
+            sources.insert(0, file_path.clone());
+        }
+
+        let entries: Vec<serde_json::Value> = sources
+            .into_iter()
+            .map(|src| {
+                let src_is_c = Path::new(&src)
+                    .extension()
+                    .and_then(|s| s.to_str())
+                    .map(|e| e.eq_ignore_ascii_case("c"))
+                    .unwrap_or(is_c_entry);
+                let mut arguments: Vec<String> = vec![if src_is_c { "gcc" } else { "g++" }.into()];
+                arguments.extend(base_flags.iter().cloned());
+                arguments.extend(include_flags.iter().cloned());
+                arguments.push("-c".into());
+                arguments.push(src.clone());
+                serde_json::json!({
+                    "directory": workspace_root,
+                    "arguments": arguments,
+                    "file": src
+                })
+            })
+            .collect();
+
+        let json = serde_json::to_string_pretty(&entries).map_err(|e| e.to_string())?;
         fs::write(&out_path, json).map_err(|e| e.to_string())?;
         Ok(out_path.to_string_lossy().to_string())
     })
@@ -602,7 +601,21 @@ mod tests {
         .unwrap();
         let parsed: serde_json::Value = serde_json::from_str(&fs::read_to_string(&out).unwrap()).unwrap();
         assert!(parsed.is_array());
+        assert_eq!(parsed[0]["arguments"][0], "g++");
         assert_eq!(parsed[0]["arguments"][1], "-std=c++23");
+
+        let c_file = dir.join("helper.c");
+        fs::write(&c_file, "int add(int a, int b) { return a + b; }\n").unwrap();
+        let out_c = ensure_compile_commands(
+            dir.to_string_lossy().to_string(),
+            c_file.to_string_lossy().to_string(),
+            "c17".into(),
+        )
+        .await
+        .unwrap();
+        let parsed_c: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&out_c).unwrap()).unwrap();
+        assert_eq!(parsed_c[0]["arguments"][0], "gcc");
         let _ = fs::remove_dir_all(&dir);
     }
 }

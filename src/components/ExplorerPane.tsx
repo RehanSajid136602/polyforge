@@ -2,7 +2,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import {
   ChevronRight,
   Copy,
-  FilePlus2,
+  FilePlus,
   Folder,
   FolderOpen,
   FolderPlus,
@@ -460,8 +460,9 @@ export function ExplorerPane({
             }}
             className="p-1 rounded text-[#8E97A8] hover:text-[#ECEFF4] hover:bg-[#1C2028] cursor-pointer"
             title="New File"
+            aria-label="New File"
           >
-            <FilePlus2 size={13.5} strokeWidth={1.5} />
+            <FilePlus size={14} strokeWidth={1.5} />
           </button>
           <button
             onClick={() => {
@@ -471,15 +472,17 @@ export function ExplorerPane({
             }}
             className="p-1 rounded text-[#8E97A8] hover:text-[#ECEFF4] hover:bg-[#1C2028] cursor-pointer"
             title="New Folder"
+            aria-label="New Folder"
           >
-            <FolderPlus size={13.5} strokeWidth={1.5} />
+            <FolderPlus size={14} strokeWidth={1.5} />
           </button>
           <button
             onClick={onRefresh}
             className="p-1 rounded text-[#8E97A8] hover:text-[#ECEFF4] hover:bg-[#1C2028] cursor-pointer"
             title="Refresh"
+            aria-label="Refresh Explorer"
           >
-            <RefreshCw size={12.5} strokeWidth={1.5} />
+            <RefreshCw size={13} strokeWidth={1.5} />
           </button>
         </div>
       </div>
@@ -513,7 +516,7 @@ export function ExplorerPane({
                 }}
                 className="w-full px-3 py-1.5 flex items-center gap-2 text-[#ECEFF4] hover:bg-[#242933] cursor-pointer"
               >
-                <FilePlus2 size={13} strokeWidth={1.5} /> New File
+                <FilePlus size={13.5} strokeWidth={1.5} /> New File
               </button>
               <button
                 onClick={() => {

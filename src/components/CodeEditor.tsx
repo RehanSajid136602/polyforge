@@ -49,7 +49,11 @@ import {
   createOfflineCompletionSource,
   type WorkspaceSymbol,
 } from "../editor/intellisense/engine";
-import { getActiveLspSession, getOrStartLspSession } from "../editor/lspClient";
+import {
+  getActiveLspSession,
+  getLastLspError,
+  getOrStartLspSession,
+} from "../editor/lspClient";
 
 interface CodeEditorProps {
   docKey?: string;
@@ -71,7 +75,7 @@ interface CodeEditorProps {
   onCursorChange?: (line: number, col: number) => void;
   onSave?: () => void;
   onBreakpointsChange?: (lines: number[]) => void;
-  onLspStatusChange?: (connected: boolean, serverName: string) => void;
+  onLspStatusChange?: (connected: boolean, serverName: string, error?: string) => void;
 }
 
 // Custom Obsidian Syntax Highlighting (matches DESIGN_SYSTEM.md)
@@ -337,6 +341,10 @@ export function CodeEditor({
   const onBpRef = useRef(onBreakpointsChange);
   const onLspStatusRef = useRef(onLspStatusChange);
   const symbolsRef = useRef<WorkspaceSymbol[]>(workspaceSymbols);
+  const docKeyRef = useRef<string | undefined>(docKey);
+  const workspaceRootRef = useRef<string | undefined>(workspaceRoot);
+  const languageRef = useRef<LanguageId>(language);
+  const standardRef = useRef<string | undefined>(standard);
   const externalUpdateRef = useRef(false);
 
   onChangeRef.current = onChange;
@@ -345,10 +353,17 @@ export function CodeEditor({
   onBpRef.current = onBreakpointsChange;
   onLspStatusRef.current = onLspStatusChange;
   symbolsRef.current = workspaceSymbols;
+  docKeyRef.current = docKey;
+  workspaceRootRef.current = workspaceRoot;
+  languageRef.current = language;
+  standardRef.current = standard;
 
-  const makeLspCompletionSource = (lang: LanguageId) => async (ctx: CompletionContext): Promise<CompletionResult | null> => {
-    if (!workspaceRoot || !docKey || (lang !== "c" && lang !== "cpp")) return null;
-    const session = getActiveLspSession(lang, workspaceRoot);
+  const makeLspCompletionSource = () => async (ctx: CompletionContext): Promise<CompletionResult | null> => {
+    const lang = languageRef.current;
+    const ws = workspaceRootRef.current;
+    const key = docKeyRef.current;
+    if (!ws || !key || (lang !== "c" && lang !== "cpp")) return null;
+    const session = getActiveLspSession(lang, ws);
     if (!session || !session.ready) return null;
     const word = ctx.matchBefore(/[A-Za-z_]\w*/);
     const triggerDot = ctx.matchBefore(/(\.|->|::)$/);
@@ -358,8 +373,8 @@ export function CodeEditor({
     const lineObj = ctx.state.doc.lineAt(pos);
     const line0 = lineObj.number - 1;
     const char0 = pos - lineObj.from;
-    session.syncDocument(docKey, lang === "c" ? "c" : "cpp", ctx.state.doc.toString());
-    const items = await session.complete(docKey, line0, char0);
+    session.syncDocument(key, lang === "c" ? "c" : "cpp", ctx.state.doc.toString());
+    const items = await session.complete(key, line0, char0);
     if (!items.length) return null;
     return {
       from: word ? word.from : pos,
@@ -401,7 +416,7 @@ export function CodeEditor({
         icons: false,
         override: [
           createOfflineCompletionSource(language, () => symbolsRef.current),
-          makeLspCompletionSource(language),
+          makeLspCompletionSource(),
         ],
       })
     ),
@@ -441,7 +456,15 @@ export function CodeEditor({
     ]),
     EditorView.updateListener.of((update) => {
       if (update.docChanged && !externalUpdateRef.current) {
-        onChangeRef.current(update.state.doc.toString());
+        const text = update.state.doc.toString();
+        onChangeRef.current(text);
+        const lang = languageRef.current;
+        const ws = workspaceRootRef.current;
+        const key = docKeyRef.current;
+        if (ws && key && (lang === "c" || lang === "cpp")) {
+          const session = getActiveLspSession(lang, ws);
+          session?.scheduleSync(key, lang === "c" ? "c" : "cpp", text, 120);
+        }
       }
       if (update.selectionSet && onCursorRef.current) {
         const head = update.state.selection.main.head;
@@ -570,7 +593,7 @@ export function CodeEditor({
             icons: false,
             override: [
               createOfflineCompletionSource(language, () => symbolsRef.current),
-              makeLspCompletionSource(language),
+              makeLspCompletionSource(),
             ],
           })
         ),
@@ -590,11 +613,11 @@ export function CodeEditor({
     getOrStartLspSession(language, workspaceRoot, docKey, std).then((session) => {
       if (cancelled) return;
       if (!session) {
-        onLspStatusRef.current?.(false, "");
+        onLspStatusRef.current?.(false, "", getLastLspError());
         return;
       }
-      unsub = session.onStatus((connected, name) => {
-        onLspStatusRef.current?.(connected, name);
+      unsub = session.onStatus((connected, name, err) => {
+        onLspStatusRef.current?.(connected, name, err);
       });
       session.syncDocument(docKey, language === "c" ? "c" : "cpp", value);
     });

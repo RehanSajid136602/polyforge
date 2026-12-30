@@ -66,6 +66,13 @@ export function FloatingHintButton({
     if (!visible) setOpen(false);
   }, [visible]);
 
+  // Clear stale hint/error whenever error output, model, or provider changes
+  useEffect(() => {
+    setHint(null);
+    setErr(null);
+    setMetaLabel("");
+  }, [errorOutput, model, providerId]);
+
   useEffect(() => {
     if (!open) return;
     updatePosition();
@@ -132,7 +139,7 @@ export function FloatingHintButton({
         ref={btnRef}
         type="button"
         onClick={() => (open ? setOpen(false) : requestHint())}
-        className="pointer-events-auto h-[26px] px-2.5 rounded-full bg-[#1C2028] border border-[#22C55E]/40 hover:border-[#22C55E]/75 text-[#ECEFF4] text-[11.5px] font-medium flex items-center gap-1.5 transition-all duration-140 ease-out cursor-pointer"
+        className="pf-ai-hint-btn pointer-events-auto h-[26px] px-2.5 rounded-full bg-[#1C2028] border border-[#22C55E]/40 hover:border-[#22C55E]/75 text-[#ECEFF4] text-[11.5px] font-medium flex items-center gap-1.5 transition-all duration-140 ease-out cursor-pointer"
         style={{
           boxShadow: "0 6px 18px rgba(0, 0, 0, 0.45), inset 0 1px 0 rgba(255,255,255,0.08)",
         }}
@@ -151,7 +158,7 @@ export function FloatingHintButton({
               right: `${anchor.right}px`,
               boxShadow: "0 14px 36px rgba(0, 0, 0, 0.62)",
             }}
-            className="fixed z-50 w-[360px] max-w-[min(380px,calc(100vw-32px))] max-h-[260px] overflow-y-auto rounded-xl bg-[#13161C] border border-[#222731] p-3.5 flex flex-col gap-2"
+            className="pf-ai-hint-popover fixed z-50 w-[360px] max-w-[min(380px,calc(100vw-32px))] max-h-[260px] overflow-y-auto rounded-xl bg-[#13161C] border border-[#222731] p-3.5 flex flex-col gap-2"
           >
             <div className="flex items-center justify-between gap-2">
               <span className="flex items-center gap-1.5 text-[11px] font-semibold uppercase tracking-[0.06em] text-[#6BFF8F]">

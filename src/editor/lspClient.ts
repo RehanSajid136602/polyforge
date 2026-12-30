@@ -10,10 +10,15 @@ export interface LspEvent {
 /** Convert a Windows or POSIX file path to a standard `file:///` URI for LSP servers. */
 export function pathToFileUri(filePath: string): string {
   const normalized = filePath.replace(/\\/g, "/");
+  const encodeSegs = (p: string) =>
+    p
+      .split("/")
+      .map((seg, i) => (i === 0 && /^[A-Za-z]:$/.test(seg) ? seg : encodeURIComponent(seg)))
+      .join("/");
   if (normalized.startsWith("/")) {
-    return `file://${encodeURI(normalized)}`;
+    return `file://${encodeSegs(normalized)}`;
   }
-  return `file:///${encodeURI(normalized)}`;
+  return `file:///${encodeSegs(normalized)}`;
 }
 
 interface PendingReq {
@@ -64,31 +69,35 @@ class LiveLspSession {
   private openVersions = new Map<string, number>();
   ready = false;
   serverName = "";
-  private listeners = new Set<(connected: boolean, name: string) => void>();
+  lastError = "";
+  private listeners = new Set<(connected: boolean, name: string, error?: string) => void>();
+  private syncTimers = new Map<string, number>();
 
   constructor(language: string, workspaceRoot: string) {
     this.language = language;
     this.workspaceRoot = workspaceRoot;
   }
 
-  onStatus(fn: (connected: boolean, name: string) => void): () => void {
+  onStatus(fn: (connected: boolean, name: string, error?: string) => void): () => void {
     this.listeners.add(fn);
-    fn(this.ready, this.serverName);
+    fn(this.ready, this.serverName, this.lastError || undefined);
     return () => this.listeners.delete(fn);
   }
 
   private emitStatus() {
-    for (const fn of this.listeners) fn(this.ready, this.serverName);
+    for (const fn of this.listeners) fn(this.ready, this.serverName, this.lastError || undefined);
   }
 
   async connect(serverPath: string, serverName: string, args: string[]): Promise<boolean> {
     this.serverName = serverName;
+    this.lastError = "";
     const channel = new Channel<LspEvent>();
     channel.onmessage = (ev) => {
       if (ev.kind === "message") {
         this.handleMessage(ev.payload);
       } else {
         this.ready = false;
+        this.lastError = ev.payload || "LSP session closed";
         this.emitStatus();
         for (const [, p] of this.pending) {
           window.clearTimeout(p.timer);
@@ -122,10 +131,12 @@ class LiveLspSession {
       });
       await this.notify("initialized", {});
       this.ready = true;
+      this.lastError = "";
       this.emitStatus();
       return true;
-    } catch {
+    } catch (err) {
       this.ready = false;
+      this.lastError = String(err);
       this.emitStatus();
       return false;
     }
@@ -177,9 +188,26 @@ class LiveLspSession {
     });
   }
 
+  scheduleSync(filePath: string, languageId: string, text: string, delayMs = 120) {
+    if (!this.ready) return;
+    const uri = pathToFileUri(filePath);
+    const prev = this.syncTimers.get(uri);
+    if (prev !== undefined) window.clearTimeout(prev);
+    const timer = window.setTimeout(() => {
+      this.syncTimers.delete(uri);
+      this.syncDocument(filePath, languageId, text);
+    }, delayMs);
+    this.syncTimers.set(uri, timer);
+  }
+
   syncDocument(filePath: string, languageId: string, text: string) {
     if (!this.ready) return;
     const uri = pathToFileUri(filePath);
+    const pendingTimer = this.syncTimers.get(uri);
+    if (pendingTimer !== undefined) {
+      window.clearTimeout(pendingTimer);
+      this.syncTimers.delete(uri);
+    }
     const prev = this.openVersions.get(uri);
     if (prev === undefined) {
       this.openVersions.set(uri, 1);
@@ -240,6 +268,11 @@ class LiveLspSession {
 
 const sessions = new Map<string, LiveLspSession>();
 const connecting = new Map<string, Promise<LiveLspSession | null>>();
+let lastLspError = "";
+
+export function getLastLspError(): string {
+  return lastLspError;
+}
 
 export function getOrStartLspSession(
   language: string,
@@ -262,13 +295,18 @@ export function getOrStartLspSession(
         serverName?: string | null;
         serverPath?: string | null;
       }>("detect_local_lsp", { language: lspLang });
-      if (!status.available || !status.serverPath) return null;
+      if (!status.available || !status.serverPath) {
+        lastLspError = "clangd not installed (install in Settings → Languages & Toolchains).";
+        return null;
+      }
 
       await invoke("ensure_compile_commands", {
         workspaceRoot,
         filePath,
         standard,
-      }).catch(() => {});
+      }).catch((e) => {
+        lastLspError = `compile_commands.json warning: ${String(e)}`;
+      });
       const launchArgs = await invoke<string[]>("get_clangd_launch_args").catch(() => [
         "--pch-storage=memory",
         "--background-index",
@@ -281,9 +319,14 @@ export function getOrStartLspSession(
         launchArgs
       );
       if (ok) {
+        lastLspError = "";
         sessions.set(key, session);
         return session;
       }
+      lastLspError = session.lastError || "clangd failed to initialize.";
+      return null;
+    } catch (e) {
+      lastLspError = String(e);
       return null;
     } finally {
       connecting.delete(key);

@@ -352,11 +352,17 @@ pub async fn fetch_models_impl(
 }
 
 fn normalize_error_sig(err: &str, source_code: Option<&str>) -> String {
-    let digit_re = Regex::new(r"\d+").unwrap();
+    use sha2::{Digest, Sha256};
+    static DIGIT_RE: once_cell::sync::Lazy<Regex> =
+        once_cell::sync::Lazy::new(|| Regex::new(r"\d+").unwrap());
     let trimmed: String = err.lines().take(20).collect::<Vec<_>>().join("\n");
-    let err_sig = digit_re.replace_all(&trimmed.to_lowercase(), "#").to_string();
+    let err_sig = DIGIT_RE.replace_all(&trimmed.to_lowercase(), "#").to_string();
     let src_hash = source_code
-        .map(|s| s.len().to_string())
+        .map(|s| {
+            let mut h = Sha256::new();
+            h.update(s.as_bytes());
+            hex::encode(&h.finalize()[..8])
+        })
         .unwrap_or_default();
     format!("{}::{}", err_sig, src_hash)
 }
@@ -416,7 +422,7 @@ pub async fn generate_hint_impl(
     source_code: Option<&str>,
 ) -> Result<String, String> {
     let key = resolve_api_key(provider_id, supplied_key);
-    let clean_base = base_url.trim().trim_end_matches('/');
+    let clean_base = validate_base_url(base_url)?;
 
     let err_lines: Vec<&str> = error_output.lines().collect();
     let trimmed_err = if err_lines.len() > 40 {
@@ -533,7 +539,9 @@ pub async fn generate_terminal_hint(
     source_code: Option<String>,
 ) -> Result<TerminalHintResponse, String> {
     let cache_key = format!(
-        "{}::{}",
+        "{}::{}::{}::{}",
+        provider_id,
+        model,
         language,
         normalize_error_sig(&error_output, source_code.as_deref())
     );
@@ -612,6 +620,31 @@ mod tests {
         assert!(validate_base_url("not-a-url").is_err());
         assert!(validate_base_url("ftp://example.com").is_err());
         assert!(validate_base_url("https://integrate.api.nvidia.com/v1").is_ok());
+    }
+
+    #[test]
+    fn cache_signature_hashes_same_length_source_edits() {
+        let err = "main.cpp:4:5: error: expected ';'";
+        let sig_a = normalize_error_sig(err, Some("int a = 1;"));
+        let sig_b = normalize_error_sig(err, Some("int b = 2;"));
+        assert_ne!(sig_a, sig_b);
+        assert_eq!(sig_a, normalize_error_sig(err, Some("int a = 1;")));
+    }
+
+    #[tokio::test]
+    async fn generate_hint_rejects_malformed_base_url() {
+        let res = generate_hint_impl(
+            "custom",
+            "not-a-url",
+            "gpt-4o-mini",
+            Some("test-key"),
+            "cpp",
+            "error: expected ';'",
+            None,
+        )
+        .await;
+        assert!(res.is_err());
+        assert!(res.unwrap_err().contains("Invalid base URL"));
     }
 
     #[tokio::test]

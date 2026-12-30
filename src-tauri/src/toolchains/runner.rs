@@ -1227,6 +1227,7 @@ pub async fn run_code(
     stdin_data: Option<String>,
     custom_path: Option<String>,
     standard: Option<String>,
+    timeout_secs: Option<u64>,
     on_event: Channel<RunStreamEvent>,
 ) -> Result<ExecutionMetrics, String> {
     // Prevent overlapping duplicate runs on rapid double-click / double F5
@@ -1241,7 +1242,7 @@ pub async fn run_code(
     let cancel = state.cancel_flag.clone();
     let is_running = state.is_running.clone();
     let live_stdin = state.live_stdin.clone();
-    let live_pty_writer = state.live_pty_writer.clone();
+    let timeout_ms = Some(timeout_secs.unwrap_or(15).clamp(1, 300) * 1000);
     let _ = stdin_data;
     let ch = on_event.clone();
 
@@ -1272,37 +1273,17 @@ pub async fn run_code(
                         diagnostics: None,
                     });
                 }
-                let run_result = if cfg!(target_os = "windows") {
-                    run_interactive_with_conpty(
-                        &run_exe,
-                        &run_args,
-                        &cwd,
-                        &cancel,
-                        &live_pty_writer,
-                        &ch,
-                    )
-                    .or_else(|_| {
-                        run_interactive_with_job_object(
-                            &run_exe,
-                            &run_args,
-                            &cwd,
-                            None,
-                            &cancel,
-                            &live_stdin,
-                            &ch,
-                        )
-                    })
-                } else {
-                    run_interactive_with_job_object(
-                        &run_exe,
-                        &run_args,
-                        &cwd,
-                        None,
-                        &cancel,
-                        &live_stdin,
-                        &ch,
-                    )
-                };
+                // Output-tab execution always uses Win32 Job Objects for timeout enforcement,
+                // real PeakProcessMemoryUsed telemetry, and separated stdout/stderr diagnostics.
+                let run_result = run_interactive_with_job_object(
+                    &run_exe,
+                    &run_args,
+                    &cwd,
+                    timeout_ms,
+                    &cancel,
+                    &live_stdin,
+                    &ch,
+                );
                 match run_result {
                     Ok((stdout, stderr, exit_code, run_ms, peak_mem, timed_out)) => {
                         let crash_note = describe_exit_code(exit_code);

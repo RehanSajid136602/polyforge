@@ -8,6 +8,9 @@ import type { ShellProfile } from "../lib/types";
 
 export interface TerminalPaneHandle {
   sendCommand: (cmd: string) => void;
+  waitUntilReadyAndRun: (cmd: string, clearFirst?: boolean) => Promise<void>;
+  sendInterrupt: () => void;
+  clear: () => void;
   focus: () => void;
 }
 
@@ -28,6 +31,23 @@ export const TerminalPane = forwardRef<TerminalPaneHandle, TerminalPaneProps>(fu
   const [shells, setShells] = useState<ShellProfile[]>([]);
   const [activeShell, setActiveShell] = useState(defaultShell || "powershell");
   const [restartTick, setRestartTick] = useState(0);
+  const ptyReadyRef = useRef(false);
+  const readyWaitersRef = useRef<Array<() => void>>([]);
+  const activeShellRef = useRef(activeShell);
+  activeShellRef.current = activeShell;
+
+  // Keep active shell synced when Settings -> Default shell changes
+  useEffect(() => {
+    if (defaultShell && defaultShell !== activeShellRef.current) {
+      setActiveShell(defaultShell);
+    }
+  }, [defaultShell]);
+
+  const markPtyReady = () => {
+    ptyReadyRef.current = true;
+    const waiters = readyWaitersRef.current.splice(0);
+    for (const resolve of waiters) resolve();
+  };
 
   useImperativeHandle(
     ref,
@@ -35,6 +55,41 @@ export const TerminalPane = forwardRef<TerminalPaneHandle, TerminalPaneProps>(fu
       sendCommand: (cmd: string) => {
         invoke("pty_write", { sessionId: sessionKey, data: `${cmd}\r` }).catch(() => {});
         termRef.current?.focus();
+      },
+      waitUntilReadyAndRun: async (cmd: string, clearFirst = false) => {
+        if (!ptyReadyRef.current) {
+          await new Promise<void>((resolve) => {
+            const timer = window.setTimeout(() => {
+              readyWaitersRef.current = readyWaitersRef.current.filter((w) => w !== done);
+              resolve();
+            }, 3000);
+            const done = () => {
+              window.clearTimeout(timer);
+              resolve();
+            };
+            readyWaitersRef.current.push(done);
+          });
+        }
+        try {
+          fitRef.current?.fit();
+        } catch {
+          // ignore
+        }
+        if (clearFirst) {
+          termRef.current?.clear();
+          const clearCmd = activeShellRef.current === "cmd" ? "cls" : "clear";
+          await invoke("pty_write", { sessionId: sessionKey, data: `${clearCmd}\r` }).catch(() => {});
+        }
+        await invoke("pty_write", { sessionId: sessionKey, data: `${cmd}\r` }).catch(() => {});
+        requestAnimationFrame(() => termRef.current?.focus());
+        termRef.current?.focus();
+      },
+      sendInterrupt: () => {
+        invoke("pty_write", { sessionId: sessionKey, data: "\x03" }).catch(() => {});
+        termRef.current?.focus();
+      },
+      clear: () => {
+        termRef.current?.clear();
       },
       focus: () => {
         try {
@@ -106,6 +161,7 @@ export const TerminalPane = forwardRef<TerminalPaneHandle, TerminalPaneProps>(fu
       }
     };
 
+    ptyReadyRef.current = false;
     invoke("pty_spawn", {
       sessionId: sessionKey,
       shellId: activeShell,
@@ -113,9 +169,15 @@ export const TerminalPane = forwardRef<TerminalPaneHandle, TerminalPaneProps>(fu
       cols: term.cols || 80,
       rows: term.rows || 24,
       onOutput: channel,
-    }).catch((e) => {
-      term.writeln(`\x1b[31mFailed to start ConPTY terminal: ${String(e)}\x1b[0m`);
-    });
+    })
+      .then(() => {
+        // Yield a tick so ConPTY finishes emitting its initial setup before queued run commands
+        window.setTimeout(markPtyReady, 40);
+      })
+      .catch((e) => {
+        term.writeln(`\x1b[31mFailed to start ConPTY terminal: ${String(e)}\x1b[0m`);
+        markPtyReady();
+      });
 
     const inputDisp = term.onData((data) => {
       invoke("pty_write", { sessionId: sessionKey, data }).catch(() => {});
@@ -148,6 +210,7 @@ export const TerminalPane = forwardRef<TerminalPaneHandle, TerminalPaneProps>(fu
     resizeObs.observe(containerRef.current);
 
     return () => {
+      ptyReadyRef.current = false;
       inputDisp.dispose();
       resizeObs.disconnect();
       invoke("pty_kill", { sessionId: sessionKey }).catch(() => {});

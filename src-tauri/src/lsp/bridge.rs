@@ -3,10 +3,13 @@ use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Write};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 use tauri::ipc::Channel;
 use tauri::State;
 
 pub const MAX_LSP_RESTARTS: u32 = 3;
+pub const MAX_LSP_FRAME_BYTES: usize = 32 * 1024 * 1024; // 32 MiB safety cap
+const HEALTHY_UPTIME_RESET: Duration = Duration::from_secs(10);
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -20,6 +23,7 @@ struct LspSession {
     child: Child,
     stdin: ChildStdin,
     restarts: u32,
+    started_at: Instant,
 }
 
 #[derive(Default)]
@@ -46,17 +50,25 @@ pub fn encode_lsp_frame(json: &str) -> Vec<u8> {
 /// Read a single `Content-Length`-framed JSON-RPC message from a buffered reader.
 pub fn read_lsp_frame<R: BufRead>(reader: &mut R) -> std::io::Result<Option<String>> {
     let mut content_length: Option<usize> = None;
+    let mut saw_header = false;
     let mut line = String::new();
     loop {
         line.clear();
         let n = reader.read_line(&mut line)?;
         if n == 0 {
+            if saw_header {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "LSP stream ended mid-header",
+                ));
+            }
             return Ok(None);
         }
         let trimmed = line.trim();
         if trimmed.is_empty() {
             break;
         }
+        saw_header = true;
         if let Some((k, v)) = trimmed.split_once(':') {
             if k.trim().eq_ignore_ascii_case("Content-Length") {
                 content_length = v.trim().parse::<usize>().ok();
@@ -64,8 +76,20 @@ pub fn read_lsp_frame<R: BufRead>(reader: &mut R) -> std::io::Result<Option<Stri
         }
     }
     let Some(len) = content_length else {
+        if saw_header {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "Missing Content-Length header in LSP message",
+            ));
+        }
         return Ok(None);
     };
+    if len > MAX_LSP_FRAME_BYTES {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("LSP frame exceeds cap ({} bytes)", len),
+        ));
+    }
     let mut buf = vec![0u8; len];
     reader.read_exact(&mut buf)?;
     Ok(Some(String::from_utf8_lossy(&buf).into_owned()))
@@ -87,9 +111,10 @@ pub fn lsp_start(
     let key = session_key(&language, &workspace_root);
     let mut map = state.sessions.lock().map_err(|e| e.to_string())?;
     let prev_restarts = if let Some(mut old) = map.remove(&key) {
+        let was_healthy = old.started_at.elapsed() >= HEALTHY_UPTIME_RESET;
         let _ = old.child.kill();
         let _ = old.child.wait();
-        old.restarts
+        if was_healthy { 0 } else { old.restarts }
     } else {
         0
     };
@@ -105,7 +130,7 @@ pub fn lsp_start(
         .current_dir(&workspace_root)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null());
+        .stderr(Stdio::piped());
     #[cfg(target_os = "windows")]
     {
         use std::os::windows::process::CommandExt;
@@ -117,10 +142,40 @@ pub fn lsp_start(
         .map_err(|e| format!("Failed to start LSP server '{}': {}", command, e))?;
     let stdin = child.stdin.take().ok_or("Failed to open LSP stdin")?;
     let stdout = child.stdout.take().ok_or("Failed to open LSP stdout")?;
+    let stderr = child.stderr.take();
+
+    let stderr_tail: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    if let Some(err_stream) = stderr {
+        let tail_ref = stderr_tail.clone();
+        std::thread::spawn(move || {
+            let reader = BufReader::new(err_stream);
+            for line in reader.lines().map_while(Result::ok) {
+                let t = line.trim();
+                if t.is_empty() {
+                    continue;
+                }
+                if let Ok(mut buf) = tail_ref.lock() {
+                    if buf.len() >= 12 {
+                        buf.remove(0);
+                    }
+                    buf.push(t.to_string());
+                }
+            }
+        });
+    }
 
     let ev_key = key.clone();
+    let tail_for_exit = stderr_tail.clone();
     std::thread::spawn(move || {
         let mut reader = BufReader::new(stdout);
+        let format_stderr = || {
+            tail_for_exit
+                .lock()
+                .ok()
+                .and_then(|v| v.last().cloned())
+                .map(|last| format!(" ({})", last))
+                .unwrap_or_default()
+        };
         loop {
             match read_lsp_frame(&mut reader) {
                 Ok(Some(msg)) => {
@@ -139,7 +194,7 @@ pub fn lsp_start(
                     let _ = on_event.send(LspEvent {
                         key: ev_key.clone(),
                         kind: "exit".into(),
-                        payload: "LSP stream closed".into(),
+                        payload: format!("LSP stream closed{}", format_stderr()),
                     });
                     break;
                 }
@@ -147,7 +202,7 @@ pub fn lsp_start(
                     let _ = on_event.send(LspEvent {
                         key: ev_key.clone(),
                         kind: "error".into(),
-                        payload: e.to_string(),
+                        payload: format!("{}{}", e, format_stderr()),
                     });
                     break;
                 }
@@ -161,6 +216,7 @@ pub fn lsp_start(
             child,
             stdin,
             restarts: prev_restarts + 1,
+            started_at: Instant::now(),
         },
     );
     Ok(key)
@@ -222,5 +278,15 @@ mod tests {
     fn lsp_frame_handles_eof_cleanly() {
         let mut cursor = Cursor::new(Vec::<u8>::new());
         assert!(read_lsp_frame(&mut cursor).unwrap().is_none());
+    }
+
+    #[test]
+    fn lsp_frame_rejects_missing_content_length_and_oversized_frames() {
+        let mut missing = Cursor::new(b"X-Other: foo\r\n\r\n".to_vec());
+        assert!(read_lsp_frame(&mut missing).is_err());
+
+        let huge = format!("Content-Length: {}\r\n\r\n", MAX_LSP_FRAME_BYTES + 1);
+        let mut cursor = Cursor::new(huge.into_bytes());
+        assert!(read_lsp_frame(&mut cursor).is_err());
     }
 }

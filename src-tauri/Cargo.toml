@@ -1,6 +1,6 @@
 [package]
 name = "polyforge"
-version = "1.0.0"
+version = "1.0.1"
 description = "Zero-config minimalist polyglot desktop IDE for Windows 11"
 authors = ["PolyForge"]
 edition = "2021"

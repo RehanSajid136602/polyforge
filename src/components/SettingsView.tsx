@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { Channel, invoke } from "@tauri-apps/api/core";
 import {
   ArrowLeft,
+  Braces,
   Check,
   Copy,
   Cpu,
@@ -209,11 +210,13 @@ export function SettingsView({
     message: string;
   } | null>(null);
   const [clangdErr, setClangdErr] = useState<string | null>(null);
+  const [clangdChecking, setClangdChecking] = useState(false);
   const [aiModels, setAiModels] = useState<AiModelItem[]>([]);
   const [modelsLoading, setModelsLoading] = useState(false);
   const [modelsStatus, setModelsStatus] = useState<{ ok: boolean; text: string } | null>(null);
   const [modelSearch, setModelSearch] = useState("");
   const [keyInput, setKeyInput] = useState(settings.aiApiKey || "");
+  const [keySaveErr, setKeySaveErr] = useState<string | null>(null);
   const [hasStoredKey, setHasStoredKey] = useState(false);
   const savedTimer = useRef<number | null>(null);
   const searchInputRef = useRef<HTMLInputElement>(null);
@@ -253,14 +256,21 @@ export function SettingsView({
     }
   };
 
-  useEffect(() => {
-    if (cat !== "toolchains") return;
+  const recheckClangd = () => {
+    setClangdChecking(true);
+    setClangdErr(null);
     invoke<{ available: boolean; version?: string | null; serverPath?: string | null }>(
       "detect_local_lsp",
       { language: "cpp" }
     )
-      .then(setClangdStatus)
-      .catch(() => {});
+      .then((res) => setClangdStatus(res))
+      .catch((e) => setClangdErr(String(e)))
+      .finally(() => setClangdChecking(false));
+  };
+
+  useEffect(() => {
+    if (cat !== "toolchains") return;
+    recheckClangd();
   }, [cat]);
 
   const handleInstallClangd = async () => {
@@ -839,12 +849,12 @@ export function SettingsView({
                 </div>
               )}
 
-              {/* C/C++ IntelliSense (clangd) 1-Click Installer Card */}
+              {/* C/C++ IntelliSense (clangd) Vault-Only Installer Card */}
               <div className="rounded-xl bg-[#13161C] border border-[#222731] overflow-hidden">
                 <div className="px-5 py-3.5 flex items-center justify-between gap-3">
                   <div className="flex items-center gap-2.5 min-w-0">
-                    <span className="w-[26px] h-[22px] rounded-lg flex items-center justify-center text-[10px] font-mono-tabular font-bold text-[#0D0F12] bg-[#3B82F6] shrink-0">
-                      LS
+                    <span className="w-[26px] h-[22px] rounded-lg flex items-center justify-center bg-[#1C2028] border border-[#242933] text-[#ECEFF4] shrink-0">
+                      <Braces size={13} strokeWidth={1.5} />
                     </span>
                     <span className="text-[13.5px] font-semibold text-[#ECEFF4] truncate">
                       C/C++ IntelliSense (clangd)
@@ -860,28 +870,45 @@ export function SettingsView({
                         className="w-1.5 h-1.5 rounded-full shrink-0"
                         style={{ backgroundColor: clangdStatus?.available ? "#22C55E" : "#F59E0B" }}
                       />
-                      {clangdStatus?.available
-                        ? `Installed${clangdStatus.version ? ` (v${clangdStatus.version})` : ""}`
+                      {clangdChecking
+                        ? "Checking…"
+                        : clangdStatus?.available
+                        ? `Ready${clangdStatus.version ? ` · v${clangdStatus.version}` : ""}${
+                            clangdStatus.serverPath?.toLowerCase().includes("\\polyforge\\toolchains\\")
+                              ? " · Vault"
+                              : " · PATH"
+                          }`
                         : "Not Installed"}
                     </span>
                   </div>
-                  <button
-                    type="button"
-                    disabled={
-                      clangdProg?.status === "downloading" ||
-                      clangdProg?.status === "extracting" ||
-                      clangdProg?.status === "registering"
-                    }
-                    onClick={handleInstallClangd}
-                    className={`h-[28px] px-3 rounded-lg text-[11.5px] flex items-center gap-1.5 shrink-0 cursor-pointer disabled:opacity-50 ${
-                      clangdStatus?.available
-                        ? "keycap-btn text-[#ECEFF4]"
-                        : "keycap-emerald font-semibold"
-                    }`}
-                  >
-                    <Download size={12} strokeWidth={1.75} />
-                    {clangdStatus?.available ? "Reinstall clangd" : "Install clangd"}
-                  </button>
+                  <div className="flex items-center gap-1.5 shrink-0">
+                    <button
+                      type="button"
+                      disabled={clangdChecking}
+                      onClick={recheckClangd}
+                      title="Re-scan clangd"
+                      aria-label="Re-scan clangd"
+                      className="keycap-btn h-[28px] w-[28px] rounded-lg flex items-center justify-center text-[#8E97A8] hover:text-[#ECEFF4] cursor-pointer disabled:opacity-50"
+                    >
+                      <RefreshCw size={12.5} strokeWidth={1.5} className={clangdChecking ? "animate-spin" : ""} />
+                    </button>
+                    <button
+                      type="button"
+                      disabled={
+                        clangdProg?.status === "downloading" ||
+                        clangdProg?.status === "extracting"
+                      }
+                      onClick={handleInstallClangd}
+                      className={`h-[28px] px-3 rounded-lg text-[11.5px] flex items-center gap-1.5 shrink-0 cursor-pointer disabled:opacity-50 ${
+                        clangdStatus?.available
+                          ? "keycap-btn text-[#ECEFF4]"
+                          : "keycap-emerald font-semibold"
+                      }`}
+                    >
+                      <Download size={12} strokeWidth={1.5} />
+                      {clangdStatus?.available ? "Reinstall clangd" : "Install clangd"}
+                    </button>
+                  </div>
                 </div>
                 <div className="px-5 pb-3 flex items-center gap-2">
                   <div
@@ -890,15 +917,24 @@ export function SettingsView({
                   >
                     <span className="truncate">
                       {clangdStatus?.serverPath ||
-                        "Installs to %LOCALAPPDATA%\\PolyForge\\toolchains\\clangd\\ & adds bin/ to User PATH safely"}
+                        "Vault-only install: %LOCALAPPDATA%\\PolyForge\\toolchains\\clangd\\ (system PATH unchanged)"}
                     </span>
                   </div>
                 </div>
                 {clangdErr && (
-                  <div className="px-5 pb-3 text-[11.5px] text-[#FFB4AD]">{clangdErr}</div>
+                  <div className="px-5 pb-3 flex items-center justify-between gap-3 text-[11.5px] text-[#FFB4AD]">
+                    <span className="truncate">{clangdErr}</span>
+                    <button
+                      type="button"
+                      onClick={handleInstallClangd}
+                      className="keycap-btn h-[24px] px-2 rounded-md text-[11px] text-[#ECEFF4] shrink-0 cursor-pointer"
+                    >
+                      Retry
+                    </button>
+                  </div>
                 )}
                 {clangdProg &&
-                  ["downloading", "extracting", "registering"].includes(clangdProg.status) && (
+                  ["downloading", "extracting"].includes(clangdProg.status) && (
                     <div className="px-5 pb-3 flex flex-col gap-1.5">
                       <div className="flex justify-between text-[11px] font-mono-tabular text-[#8E97A8]">
                         <span>{clangdProg.message}</span>
@@ -1197,7 +1233,7 @@ export function SettingsView({
                   highlight={isMatch("hints") || isMatch("plain")}
                 >
                   <span className="h-[22px] px-2 rounded-full bg-[#1C2028] border border-[#242933] text-[10.5px] font-mono-tabular text-[#6BFF8F] flex items-center mr-2">
-                    55+ rules
+                    63 rules
                   </span>
                   <ToggleSwitch
                     label="Inline plain-English hints"
@@ -1235,6 +1271,8 @@ export function SettingsView({
                       });
                       setAiModels([]);
                       setModelsStatus(null);
+                      setKeyInput("");
+                      setKeySaveErr(null);
                     }}
                     options={PROVIDER_PRESETS.map((p) => ({
                       value: p.id,
@@ -1276,10 +1314,13 @@ export function SettingsView({
                                 apiKey: keyInput.trim(),
                               })
                                 .then(() => {
+                                  setKeySaveErr(null);
                                   setHasStoredKey(true);
                                   refreshModels(currentProvider, currentBaseUrl, keyInput.trim());
                                 })
-                                .catch(() => {});
+                                .catch((err) => {
+                                  setKeySaveErr(`Failed to save API key: ${String(err)}`);
+                                });
                             }
                           }}
                           placeholder={hasStoredKey ? "•••••••• (saved in keyring)" : "Paste API key…"}
@@ -1309,6 +1350,11 @@ export function SettingsView({
                         )}
                       </button>
                     </div>
+                    {keySaveErr && (
+                      <span className="text-[11px] font-mono-tabular px-2 py-0.5 rounded-full bg-[#3B1211] text-[#FFB4AD]">
+                        {keySaveErr}
+                      </span>
+                    )}
                     {modelsStatus && (
                       <span
                         className={`text-[11px] font-mono-tabular px-2 py-0.5 rounded-full ${

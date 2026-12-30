@@ -1,0 +1,269 @@
+/* View Transitions API Circular Wipe Guard */
+::view-transition-old(root),
+::view-transition-new(root) {
+  animation: none;
+  mix-blend-mode: normal;
+}
+::view-transition-new(root) {
+  z-index: 2;
+}
+
+/* ==========================================================================
+   Dark 3D Cartoon Theme — strictly scoped to [data-theme="cartoon-3d"]
+   Default Obsidian Minimal mode remains 100% untouched.
+   ========================================================================== */
+
+[data-theme="cartoon-3d"],
+[data-theme="cartoon-3d"] body,
+[data-theme="cartoon-3d"] #root {
+  background:
+    radial-gradient(circle at 50% 42%, #1a1833 0%, #121122 58%, #0e0d1c 100%) !important;
+  background-color: #121122 !important;
+}
+
+/* Subtle ambient starlight specks along outer margins only */
+[data-theme="cartoon-3d"] .pf-app-shell {
+  background:
+    radial-gradient(1.5px 1.5px at 2% 18%, rgba(255, 255, 255, 0.35), transparent),
+    radial-gradient(1.5px 1.5px at 98% 12%, rgba(125, 211, 252, 0.4), transparent),
+    radial-gradient(1.2px 1.2px at 1.5% 84%, rgba(216, 180, 254, 0.35), transparent),
+    radial-gradient(1.5px 1.5px at 98.5% 88%, rgba(253, 186, 116, 0.35), transparent),
+    radial-gradient(circle at 50% 40%, #1a1833 0%, #121122 60%, #0e0d1c 100%);
+}
+
+/* Floating Chunky 3D Title Bar */
+[data-theme="cartoon-3d"] .pf-titlebar {
+  background: linear-gradient(180deg, #211f3d 0%, #18172e 100%) !important;
+  border: 2.5px solid #07060f !important;
+  border-radius: 16px !important;
+  margin: 8px 8px 0 8px !important;
+  height: 46px !important;
+  box-shadow:
+    0 4px 0 #07060f,
+    0 10px 22px rgba(0, 0, 0, 0.42),
+    inset 0 1.5px 0 rgba(255, 255, 255, 0.16) !important;
+}
+
+/* Workspace Body Gaps for Floating 3D Panels */
+[data-theme="cartoon-3d"] .pf-workspace-body {
+  padding: 8px !important;
+  gap: 8px !important;
+}
+
+/* Floating 3D Rail, Sidebar, Editor Card, Bottom Dock */
+[data-theme="cartoon-3d"] .pf-rail,
+[data-theme="cartoon-3d"] .pf-sidebar,
+[data-theme="cartoon-3d"] .pf-editor-panel,
+[data-theme="cartoon-3d"] .pf-dock-panel {
+  background: #1b1a32 !important;
+  border: 2.5px solid #07060f !important;
+  border-radius: 16px !important;
+  box-shadow:
+    0 5px 0 #07060f,
+    0 12px 24px rgba(0, 0, 0, 0.45),
+    inset 0 1.5px 0 rgba(255, 255, 255, 0.12) !important;
+}
+
+[data-theme="cartoon-3d"] .pf-rail {
+  width: 50px !important;
+}
+
+[data-theme="cartoon-3d"] .pf-statusbar {
+  background: #16152b !important;
+  border: 2px solid #07060f !important;
+  border-radius: 12px !important;
+  margin: 0 8px 8px 8px !important;
+  box-shadow:
+    0 3px 0 #07060f,
+    inset 0 1px 0 rgba(255, 255, 255, 0.1) !important;
+}
+
+/* Glossy 3D Push-Down Arcade Buttons */
+[data-theme="cartoon-3d"] .keycap-btn {
+  background: linear-gradient(180deg, #2e2d4d 0%, #23223d 100%) !important;
+  border: 2.5px solid #07060f !important;
+  border-radius: 12px !important;
+  color: #f8fafc !important;
+  box-shadow:
+    0 4px 0 #111022,
+    inset 0 2px 0 rgba(255, 255, 255, 0.22) !important;
+  transition: transform 100ms ease-out, box-shadow 100ms ease-out, filter 120ms ease-out !important;
+}
+[data-theme="cartoon-3d"] .keycap-btn:hover:not(:disabled) {
+  filter: brightness(1.1);
+}
+[data-theme="cartoon-3d"] .keycap-btn:active:not(:disabled) {
+  transform: translateY(3px) !important;
+  box-shadow: 0 1px 0 #111022 !important;
+}
+
+/* Play CTA — Chunky Glowing Emerald */
+[data-theme="cartoon-3d"] .keycap-emerald,
+[data-theme="cartoon-3d"] .pf-btn-play {
+  background: linear-gradient(180deg, #34d399 0%, #16a34a 100%) !important;
+  border: 2.5px solid #07060f !important;
+  border-radius: 12px !important;
+  color: #052e16 !important;
+  box-shadow:
+    0 4px 0 #15803d,
+    inset 0 2px 0 rgba(255, 255, 255, 0.42) !important;
+  transition: transform 100ms ease-out, box-shadow 100ms ease-out !important;
+}
+[data-theme="cartoon-3d"] .keycap-emerald:active:not(:disabled),
+[data-theme="cartoon-3d"] .pf-btn-play:active:not(:disabled) {
+  transform: translateY(3px) !important;
+  box-shadow: 0 1px 0 #15803d !important;
+}
+
+/* Specific Execution Cluster 3D Arcade Buttons */
+[data-theme="cartoon-3d"] .pf-toolchain-pill {
+  background: linear-gradient(180deg, #3b82f6 0%, #2563eb 100%) !important;
+  border: 2.5px solid #07060f !important;
+  border-radius: 12px !important;
+  color: #ffffff !important;
+  box-shadow:
+    0 4px 0 #1d4ed8,
+    inset 0 2px 0 rgba(255, 255, 255, 0.35) !important;
+}
+[data-theme="cartoon-3d"] .pf-btn-debug {
+  background: linear-gradient(180deg, #fbbf24 0%, #ea580c 100%) !important;
+  border: 2.5px solid #07060f !important;
+  color: #271000 !important;
+  box-shadow:
+    0 4px 0 #9a3412,
+    inset 0 2px 0 rgba(255, 255, 255, 0.4) !important;
+}
+[data-theme="cartoon-3d"] .pf-btn-debug:active {
+  transform: translateY(3px) !important;
+  box-shadow: 0 1px 0 #9a3412 !important;
+}
+[data-theme="cartoon-3d"] .pf-btn-build {
+  background: linear-gradient(180deg, #38bdf8 0%, #0284c7 100%) !important;
+  border: 2.5px solid #07060f !important;
+  color: #082f49 !important;
+  box-shadow:
+    0 4px 0 #0369a1,
+    inset 0 2px 0 rgba(255, 255, 255, 0.4) !important;
+}
+[data-theme="cartoon-3d"] .pf-btn-build:active:not(:disabled) {
+  transform: translateY(3px) !important;
+  box-shadow: 0 1px 0 #0369a1 !important;
+}
+[data-theme="cartoon-3d"] .pf-btn-stop-idle {
+  background: linear-gradient(180deg, #333252 0%, #252440 100%) !important;
+  border: 2.5px solid #07060f !important;
+  border-radius: 12px !important;
+  color: #8b8aa8 !important;
+  box-shadow: 0 4px 0 #19182e !important;
+}
+[data-theme="cartoon-3d"] .pf-btn-stop-active {
+  background: linear-gradient(180deg, #fb7185 0%, #e11d48 100%) !important;
+  border: 2.5px solid #07060f !important;
+  border-radius: 12px !important;
+  color: #ffffff !important;
+  box-shadow:
+    0 4px 0 #9f1239,
+    inset 0 2px 0 rgba(255, 255, 255, 0.35) !important;
+}
+
+/* Floating AI Hint Button — Cyan to Magenta Gradient */
+[data-theme="cartoon-3d"] .pf-ai-hint-btn {
+  background: linear-gradient(135deg, #22d3ee 0%, #a855f7 52%, #ec4899 100%) !important;
+  border: 2.5px solid #07060f !important;
+  color: #ffffff !important;
+  font-weight: 700 !important;
+  box-shadow:
+    0 4px 0 #6b21a8,
+    0 8px 18px rgba(168, 85, 247, 0.35),
+    inset 0 2px 0 rgba(255, 255, 255, 0.42) !important;
+}
+[data-theme="cartoon-3d"] .pf-ai-hint-btn:active {
+  transform: translateY(3px) !important;
+  box-shadow: 0 1px 0 #6b21a8 !important;
+}
+
+/* Upward 3D Comic Speech Bubble for AI HINT Popover */
+[data-theme="cartoon-3d"] .pf-ai-hint-popover {
+  background: linear-gradient(180deg, #252245 0%, #191733 100%) !important;
+  border: 2.5px solid #a855f7 !important;
+  border-radius: 16px !important;
+  overflow: visible !important;
+  box-shadow:
+    0 6px 0 #3b0764,
+    0 18px 36px rgba(0, 0, 0, 0.62),
+    inset 0 1.5px 0 rgba(255, 255, 255, 0.16) !important;
+}
+[data-theme="cartoon-3d"] .pf-ai-hint-popover::after {
+  content: "";
+  position: absolute;
+  bottom: -10px;
+  right: 22px;
+  width: 14px;
+  height: 14px;
+  background: #191733;
+  border-right: 2.5px solid #a855f7;
+  border-bottom: 2.5px solid #a855f7;
+  transform: rotate(45deg);
+}
+
+/* Popped-Up 3D Sky-Blue Active Editor Tab */
+[data-theme="cartoon-3d"] .pf-tab-active {
+  background: linear-gradient(180deg, #38bdf8 0%, #2563eb 100%) !important;
+  color: #ffffff !important;
+  font-weight: 600 !important;
+  border: 2px solid #07060f !important;
+  border-radius: 10px !important;
+  margin: 3px 4px !important;
+  height: calc(100% - 6px) !important;
+  box-shadow:
+    0 3px 0 #1e3a8a,
+    inset 0 1.5px 0 rgba(255, 255, 255, 0.38) !important;
+}
+
+/* Active Explorer Row — Glowing 3D Blue Pill */
+[data-theme="cartoon-3d"] .pf-explorer-active {
+  background: linear-gradient(180deg, #3b82f6 0%, #2563eb 100%) !important;
+  color: #ffffff !important;
+  border: 1.5px solid #07060f !important;
+  border-radius: 10px !important;
+  box-shadow:
+    0 3px 0 #1e3a8a,
+    inset 0 1.5px 0 rgba(255, 255, 255, 0.3) !important;
+}
+
+/* Inline Error Hint Pill — Coral Red 3D Comic Speech Bubble */
+[data-theme="cartoon-3d"] .cm-inline-hint {
+  position: relative;
+  background: linear-gradient(180deg, #ef4444 0%, #b91c1c 100%) !important;
+  border: 2px solid #07060f !important;
+  border-radius: 10px !important;
+  color: #ffffff !important;
+  font-weight: 600 !important;
+  padding: 2px 10px !important;
+  box-shadow:
+    0 3px 0 #07060f,
+    inset 0 1.5px 0 rgba(255, 255, 255, 0.32) !important;
+}
+[data-theme="cartoon-3d"] .cm-inline-hint::before {
+  content: "";
+  position: absolute;
+  left: -6px;
+  top: 50%;
+  width: 8px;
+  height: 8px;
+  background: #dc2626;
+  border-left: 2px solid #07060f;
+  border-bottom: 2px solid #07060f;
+  transform: translateY(-50%) rotate(45deg);
+}
+
+/* Deep Twilight Editor Surface */
+[data-theme="cartoon-3d"] .cm-editor,
+[data-theme="cartoon-3d"] .cm-gutters {
+  background-color: #16152b !important;
+}
+
+/* Subtle tinted vertical indent guide in Cartoon 3D mode */
+[data-theme="cartoon-3d"] .explorer-indent-guide {
+  border-left: 1.5px solid rgba(125, 211, 252, 0.22) !important;
+}
